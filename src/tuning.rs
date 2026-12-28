@@ -24,8 +24,13 @@
 //!   curva VF (o mesmo efeito do "core clock" do Afterburner),
 //!   somado aos offsets da curva ao aplicar.
 //!
-//! Proteções (fail-closed, B6): faixa desconhecida desabilita o
-//! controle (sem MinMax lido não escreve memória/power/temp; fan
+//! Proteções (B6, ajustado na 0.9.4 para uso próprio): faixa
+//! lida da placa manda; quando o driver GeForce não expõe
+//! MinMax de memória nem limiares acústicos do temp limit,
+//! usa faixa conservadora documentada na tela (memória
+//! -1000..+2000 MHz, temp limit 65..90 °C) e a recusa do
+//! driver na escrita vira erro visível; power sem faixa lida
+//! continua desabilitado; fan
 //! sem min/max lidos não aceita nível manual/curva); core offset
 //! sem faixa lida do driver fica no teto conservador documentado
 //! em `CORE_OFFSET_MAX_MHZ`; curva final validada já com core
@@ -44,7 +49,9 @@
 //! de volta honesta (0 pontos VF relidos = erro, fan confere
 //! nível/modo relidos, subsistema ausente gera linha de erro e
 //! não grava curva como ativa); NVAPI e NVML só escrevem casados
-//! na mesma GPU por PCI bus/device; DLLs só da System32 via
+//! na mesma GPU (PCI exato, PCI só-bus único, ou GPU única dos
+//! dois lados com mesmo nome/device id — método e valores crus
+//! no log); DLLs só da System32 via
 //! `LoadLibraryExW` + `LOAD_LIBRARY_SEARCH_SYSTEM32` com caminho
 //! de `GetSystemDirectoryW` (nada de nome puro nem `%SystemRoot%`).
 //! Número ausente é `None` ("sem leitura"), nunca zero inventado.
@@ -113,6 +120,28 @@ pub const TEMP_LEITURA_MAX_C: u32 = 200;
 pub const MEM_OFFSET_LIMITES_MHZ: (i32, i32) = (-2000, 4000);
 pub const POWER_LIMIT_LIMITES_PCT: (i32, i32) = (30, 150);
 pub const TEMP_LIMIT_LIMITES_C: (i32, i32) = (50, 100);
+/// Faixas conservadoras (0.9.4, uso próprio) quando o driver
+/// GeForce não expõe MinMax: na RTX 5060/driver 621.61 o
+/// `nvmlDeviceGetMemClkMinMaxVfOffset` e os limiares acústicos
+/// (ACOUSTIC_MIN/MAX) não vêm, e desabilitar tudo por isso
+/// matava o tuning. Não é limite inventado da placa: é teto
+/// nosso, dito na tela; o driver ainda pode recusar/prender
+/// na escrita e o erro aparece. Memória +2000 já é OC forte;
+/// temp limit 90 °C fica abaixo do slowdown típico.
+pub const MEM_OFFSET_CONSERVADOR_MHZ: (i32, i32) = (-1000, 2000);
+pub const TEMP_LIMIT_CONSERVADOR_C: (i32, i32) = (65, 90);
+
+/// Faixa utilizável: a lida da placa se existir; senão a
+/// conservadora documentada. Devolve (faixa, veio_da_placa).
+pub fn faixa_ou_conservadora(
+    lida: Option<(i32, i32)>,
+    conservadora: (i32, i32),
+) -> ((i32, i32), bool) {
+    match lida {
+        Some(f) if f.0 <= f.1 => (f, true),
+        _ => (conservadora, false),
+    }
+}
 /// Falhas seguidas de escrita no tick do fan antes de desistir
 /// do modo manual/curva e voltar ao automático (com aviso).
 pub const FAN_TICK_MAX_FALHAS: u32 = 5;
@@ -583,6 +612,112 @@ pub fn piso_fan_efetivo(faixa_agregada: (i32, i32), abaixo_do_piso: bool) -> i32
 /// ambiguidade devolve `None` e a escrita desabilita em vez de
 /// misturar placas (curva numa, temperatura do failsafe noutra)
 /// ou de trocar silenciosamente a GPU alvo.
+/// Identidade de uma GPU num dos subsistemas, para casamento.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IdentidadeGpu {
+    /// (bus, device/slot) PCI quando exposto.
+    pub pci: Option<(u32, u32)>,
+    pub nome: Option<String>,
+    /// PCI device id no formato (device<<16)|vendor, ex. 0x2C0510DE.
+    pub device_id: Option<u32>,
+}
+
+/// Como NVAPI e NVML casaram (vai para o log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetodoCasamento {
+    PciExato,
+    PciSoBus,
+    UnicaMesmoNome,
+    UnicaMesmoDeviceId,
+}
+
+impl MetodoCasamento {
+    pub fn rotulo(self) -> &'static str {
+        match self {
+            MetodoCasamento::PciExato => "PCI bus/device exato",
+            MetodoCasamento::PciSoBus => "PCI só-bus único (slot/device divergem)",
+            MetodoCasamento::UnicaMesmoNome => "GPU única dos dois lados, mesmo nome",
+            MetodoCasamento::UnicaMesmoDeviceId => {
+                "GPU única dos dois lados, mesmo PCI device id"
+            }
+        }
+    }
+}
+
+/// Nome comparável: minúsculas, sem marca/linha nem pontuação
+/// ("NVIDIA GeForce RTX 5060" e "GeForce RTX 5060" casam).
+pub fn normalizar_nome_gpu(nome: &str) -> String {
+    nome.to_lowercase()
+        .replace("nvidia", " ")
+        .replace("geforce", " ")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Casamento robusto NVAPI×NVML (0.9.4). Na RTX 5060 real o
+/// PCI exato não casou: o "slot" do NVAPI
+/// (`GetBusSlotId`) não é necessariamente o device PCI do
+/// NVML, e um dos lados pode nem expor PCI. Ordem: PCI exato
+/// único → bus único dos dois lados → GPU única dos dois
+/// lados com mesmo nome normalizado ou mesmo device id.
+/// Multi-GPU ambíguo continua sem casar (escrita desabilita).
+pub fn casar_gpu_robusto(
+    nvapi: &[IdentidadeGpu],
+    nvml: &[IdentidadeGpu],
+) -> Option<(usize, usize, MetodoCasamento)> {
+    let alvo = nvapi.first()?;
+    // 1) PCI exato único.
+    if let Some(pci) = alvo.pci {
+        let api_ok = nvapi.iter().filter(|g| g.pci == Some(pci)).count() == 1;
+        let pares: Vec<usize> = nvml
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.pci == Some(pci))
+            .map(|(j, _)| j)
+            .collect();
+        if api_ok && pares.len() == 1 {
+            return Some((0, pares[0], MetodoCasamento::PciExato));
+        }
+    }
+    // 2) Bus único dos dois lados (slot/device podem divergir).
+    if let Some((bus, _)) = alvo.pci {
+        let api_ok = nvapi
+            .iter()
+            .filter(|g| g.pci.map(|p| p.0) == Some(bus))
+            .count()
+            == 1;
+        let pares: Vec<usize> = nvml
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.pci.map(|p| p.0) == Some(bus))
+            .map(|(j, _)| j)
+            .collect();
+        if api_ok && pares.len() == 1 {
+            return Some((0, pares[0], MetodoCasamento::PciSoBus));
+        }
+    }
+    // 3) GPU única dos dois lados: mesmo nome ou device id.
+    if nvapi.len() == 1 && nvml.len() == 1 {
+        let outro = &nvml[0];
+        if let (Some(a), Some(b)) = (alvo.device_id, outro.device_id) {
+            if a != 0 && a == b {
+                return Some((0, 0, MetodoCasamento::UnicaMesmoDeviceId));
+            }
+        }
+        if let (Some(a), Some(b)) = (&alvo.nome, &outro.nome) {
+            let (na, nb) = (normalizar_nome_gpu(a), normalizar_nome_gpu(b));
+            if !na.is_empty() && na == nb {
+                return Some((0, 0, MetodoCasamento::UnicaMesmoNome));
+            }
+        }
+    }
+    None
+}
+
 pub fn casar_gpu(
     nvapi_pci: &[(u32, u32)],
     nvml_pci: &[(u32, u32)],
@@ -1064,6 +1199,7 @@ mod win {
     const ID_GET_ERROR_MESSAGE: u32 = 0x6C2D_048C;
     const ID_GET_BUS_ID: u32 = 0x1BE0_B8E5;
     const ID_GET_BUS_SLOT_ID: u32 = 0x2A0A_350F;
+    const ID_GET_PCI_IDENTIFIERS: u32 = 0x2DDF_B66E;
     const ID_VF_GET_INFO: u32 = 0x507B_4B59;
     const ID_VF_GET_STATUS: u32 = 0x2153_7AD4;
     const ID_VF_GET_CONTROL: u32 = 0x23F1_B133;
@@ -1086,6 +1222,8 @@ mod win {
         /// PCI (bus, slot) de cada GPU enumerada, quando o
         /// driver expõe; `None` = casamento impossível.
         pci: Vec<Option<(u32, u32)>>,
+        identidades: Vec<IdentidadeGpu>,
+        pci_cru: Vec<String>,
     }
 
     impl Nvapi {
@@ -1140,11 +1278,32 @@ mod win {
                 gpus,
                 nome: None,
                 pci: Vec::new(),
+                identidades: Vec::new(),
+                pci_cru: Vec::new(),
             };
             nvapi.pci = nvapi
                 .gpus
                 .iter()
                 .map(|gpu| nvapi.pci_da_gpu(*gpu))
+                .collect();
+            nvapi.identidades = nvapi
+                .gpus
+                .iter()
+                .enumerate()
+                .map(|(i, gpu)| IdentidadeGpu {
+                    pci: nvapi.pci.get(i).copied().flatten(),
+                    nome: nvapi.nome_da_gpu(*gpu),
+                    device_id: nvapi.device_id_da_gpu(*gpu),
+                })
+                .collect();
+            nvapi.pci_cru = nvapi
+                .identidades
+                .iter()
+                .enumerate()
+                .map(|(i, id)| format!(
+                    "NVAPI[{i}] nome={:?} pci(bus,slot)={:?} deviceId={:?}",
+                    id.nome, id.pci,
+                    id.device_id.map(|d| format!("{d:#010x}"))))
                 .collect();
             nvapi.escolher(0);
             Ok(nvapi)
@@ -1172,6 +1331,33 @@ mod win {
             } else {
                 None
             }
+        }
+
+
+        fn nome_da_gpu(&self, gpu: usize) -> Option<String> {
+            let f = unsafe { (self.query)(ID_GET_FULL_NAME) };
+            if f.is_null() { return None; }
+            let f: unsafe extern "system" fn(usize, *mut u8) -> i32 =
+                unsafe { std::mem::transmute_copy(&f) };
+            let mut buffer = [0u8; 64];
+            if unsafe { f(gpu, buffer.as_mut_ptr()) } == 0 {
+                let fim = buffer.iter().position(|b| *b == 0).unwrap_or(64);
+                let texto = String::from_utf8_lossy(&buffer[..fim]).trim().to_string();
+                if texto.is_empty() { None } else { Some(texto) }
+            } else { None }
+        }
+
+        fn device_id_da_gpu(&self, gpu: usize) -> Option<u32> {
+            // GetPCIIdentifiers: deviceId (device<<16)|vendor,
+            // igual ao pciDeviceId do NVML.
+            let f = unsafe { (self.query)(ID_GET_PCI_IDENTIFIERS) };
+            if f.is_null() { return None; }
+            let f: unsafe extern "system" fn(usize, *mut u32, *mut u32, *mut u32, *mut u32) -> i32 =
+                unsafe { std::mem::transmute_copy(&f) };
+            let (mut dev, mut sub, mut rev, mut ext) = (0u32, 0u32, 0u32, 0u32);
+            if unsafe { f(gpu, &mut dev, &mut sub, &mut rev, &mut ext) } == 0 && dev != 0 {
+                Some(dev)
+            } else { None }
         }
 
         fn escolher(&mut self, indice: usize) {
@@ -1682,6 +1868,8 @@ mod win {
         driver: Option<String>,
         /// PCI (bus, device) de cada aparelho, quando exposto.
         pci: Vec<Option<(u32, u32)>>,
+        identidades: Vec<IdentidadeGpu>,
+        pci_cru: Vec<String>,
     }
     impl Drop for Nvml {
         fn drop(&mut self) {
@@ -1762,14 +1950,77 @@ mod win {
                 nome: None,
                 driver,
                 pci: Vec::new(),
+                identidades: Vec::new(),
+                pci_cru: Vec::new(),
             };
             nvml.pci = nvml
                 .aparelhos
                 .iter()
                 .map(|aparelho| nvml.pci_do_aparelho(*aparelho))
                 .collect();
+            nvml.identidades = nvml
+                .aparelhos
+                .iter()
+                .enumerate()
+                .map(|(i, aparelho)| IdentidadeGpu {
+                    pci: nvml.pci.get(i).copied().flatten(),
+                    nome: nvml.nome_do_aparelho(*aparelho),
+                    device_id: nvml.device_id_do_aparelho(*aparelho),
+                })
+                .collect();
+            nvml.pci_cru = nvml
+                .aparelhos
+                .iter()
+                .enumerate()
+                .map(|(i, aparelho)| format!(
+                    "NVML[{i}] nome={:?} pci(bus,device)={:?} deviceId={:?} cru={}",
+                    nvml.identidades[i].nome,
+                    nvml.identidades[i].pci,
+                    nvml.identidades[i].device_id.map(|d| format!("{d:#010x}")),
+                    nvml.pci_cru_do_aparelho(*aparelho)))
+                .collect();
             nvml.escolher(0);
             Ok(nvml)
+        }
+
+
+        fn pci_buffer(&self, aparelho: usize) -> Option<[u8; 128]> {
+            let f: unsafe extern "system" fn(usize, *mut u8) -> NvmlRet =
+                simbolo(self.modulo, "nvmlDeviceGetPciInfo_v3")
+                    .or_else(|| simbolo(self.modulo, "nvmlDeviceGetPciInfo_v2"))?;
+            let mut buffer = [0u8; 128];
+            if unsafe { f(aparelho, buffer.as_mut_ptr()) } != 0 { return None; }
+            Some(buffer)
+        }
+        fn device_id_do_aparelho(&self, aparelho: usize) -> Option<u32> {
+            let buffer = self.pci_buffer(aparelho)?;
+            let dev = ler_u32(&buffer, 44);
+            if dev != 0 { Some(dev) } else { None }
+        }
+        fn pci_cru_do_aparelho(&self, aparelho: usize) -> String {
+            match self.pci_buffer(aparelho) {
+                Some(buffer) => {
+                    let fim = buffer[..32].iter().position(|b| *b == 0).unwrap_or(32);
+                    format!("busId={:?} domain={} bus={} device={} pciDeviceId={:#010x} subSystemId={:#010x}",
+                        String::from_utf8_lossy(&buffer[..fim]),
+                        ler_u32(&buffer, 32), ler_u32(&buffer, 36),
+                        ler_u32(&buffer, 40), ler_u32(&buffer, 44),
+                        ler_u32(&buffer, 48))
+                }
+                None => "sem nvmlDeviceGetPciInfo_v3/_v2 ou recusado".into(),
+            }
+        }
+        fn nome_do_aparelho(&self, aparelho: usize) -> Option<String> {
+            simbolo::<unsafe extern "system" fn(usize, *mut u8, u32) -> NvmlRet>(
+                self.modulo, "nvmlDeviceGetName")
+            .and_then(|f| {
+                let mut buffer = [0u8; 96];
+                if unsafe { f(aparelho, buffer.as_mut_ptr(), 96) } == 0 {
+                    let fim = buffer.iter().position(|b| *b == 0).unwrap_or(96);
+                    let texto = String::from_utf8_lossy(&buffer[..fim]).trim().to_string();
+                    if texto.is_empty() { None } else { Some(texto) }
+                } else { None }
+            })
         }
 
         fn pci_do_aparelho(&self, aparelho: usize) -> Option<(u32, u32)> {
@@ -1939,18 +2190,46 @@ mod win {
             }
         }
 
-        fn mem_faixa(&self) -> Option<(i32, i32)> {
+        /// Faixa de memória lida: API nova
+        /// `nvmlDeviceGetClockOffsets` (555+, a MinMaxVfOffset
+        /// foi depreciada) e depois a antiga. 0..0 = sem faixa.
+        fn mem_faixa_lida(&self) -> Option<(i32, i32)> {
+            if let Some(f) = simbolo::<unsafe extern "system" fn(usize, *mut u8) -> NvmlRet>(
+                self.modulo, "nvmlDeviceGetClockOffsets")
+            {
+                // nvmlClockOffset_t: version,type,pstate,offset,
+                // min,max (24 B); version=(1<<24)|24; MEM=2; P0=0.
+                let mut buffer = [0u8; 24];
+                buffer[0..4].copy_from_slice(&((1u32 << 24) | 24).to_le_bytes());
+                buffer[4..8].copy_from_slice(&2u32.to_le_bytes());
+                if unsafe { f(self.aparelho, buffer.as_mut_ptr()) } == 0 {
+                    let faixa = faixa_efetiva(
+                        Some((ler_i32(&buffer, 16), ler_i32(&buffer, 20))),
+                        MEM_OFFSET_LIMITES_MHZ);
+                    if let Some(faixa) = faixa.filter(|f| *f != (0, 0)) {
+                        return Some(faixa);
+                    }
+                }
+            }
             faixa_efetiva(
                 self.ler_par_i32("nvmlDeviceGetMemClkMinMaxVfOffset"),
-                MEM_OFFSET_LIMITES_MHZ,
-            )
+                MEM_OFFSET_LIMITES_MHZ)
+            .filter(|f| *f != (0, 0))
         }
-        fn temp_faixa(&self) -> Option<(i32, i32)> {
+        fn mem_faixa(&self) -> Option<(i32, i32)> {
+            Some(faixa_ou_conservadora(self.mem_faixa_lida(),
+                MEM_OFFSET_CONSERVADOR_MHZ).0)
+        }
+        fn temp_faixa_lida(&self) -> Option<(i32, i32)> {
             let lida = match (self.temp_limiar(4), self.temp_limiar(6)) {
                 (Some(min), Some(max)) => Some((min, max)),
                 _ => None,
             };
             faixa_efetiva(lida, TEMP_LIMIT_LIMITES_C)
+        }
+        fn temp_faixa(&self) -> Option<(i32, i32)> {
+            Some(faixa_ou_conservadora(self.temp_faixa_lida(),
+                TEMP_LIMIT_CONSERVADOR_C).0)
         }
         /// (padrão mW, atual mW, faixa % efetiva, faixa mW da placa)
         fn power_info(&self) -> Option<(u32, Option<u32>, (i32, i32), (u32, u32))> {
@@ -2040,41 +2319,32 @@ mod win {
                 Ok(n) => (Some(n), None),
                 Err(e) => (None, Some(e)),
             };
-            // Casamento NVAPI×NVML na mesma GPU por PCI bus/device.
-            // Com os dois subsistemas presentes e sem casamento
-            // seguro, nenhuma escrita acontece (curva/fans numa
-            // placa e temperatura do failsafe noutra, nunca).
+            // Casamento NVAPI×NVML na mesma GPU (robusto, 0.9.4):
+            // PCI exato, PCI só-bus único, ou GPU única dos dois
+            // lados com mesmo nome/device id. Valores crus dos
+            // dois lados sempre no log p/ diagnóstico.
             let mut escrita_desabilitada: Option<String> = None;
             if let (Some(api), Some(ml)) = (&mut nvapi, &mut nvml) {
-                let pci_api: Vec<(u32, u32)> =
-                    api.pci.iter().filter_map(|p| *p).collect();
-                let pci_ml: Vec<(u32, u32)> =
-                    ml.pci.iter().filter_map(|p| *p).collect();
-                // Índices originais: só casa se todos expõem PCI.
-                let casamento = if pci_api.len() == api.pci.len()
-                    && pci_ml.len() == ml.pci.len()
-                {
-                    casar_gpu(&pci_api, &pci_ml)
-                } else {
-                    None
-                };
-                match casamento {
-                    Some((i, j)) => {
+                for linha in api.pci_cru.iter().chain(ml.pci_cru.iter()) {
+                    crate::log(&format!("tuning GPU identidade: {linha}"));
+                }
+                match casar_gpu_robusto(&api.identidades, &ml.identidades) {
+                    Some((i, j, metodo)) => {
                         api.escolher(i);
                         ml.escolher(j);
                         crate::log(&format!(
-                            "tuning GPU casada por PCI bus/device {:?}: {}",
-                            pci_api[i],
+                            "tuning GPU casada ({}): {}",
+                            metodo.rotulo(),
                             ml.nome.clone().unwrap_or_else(|| "?".into())
                         ));
                     }
                     None => {
                         escrita_desabilitada = Some(
-                            "NVAPI e NVML não casaram na mesma GPU por PCI bus/device — escrita de tuning desabilitada"
+                            "NVAPI e NVML não casaram na mesma GPU (PCI/nome/device id) — escrita de tuning desabilitada; valores crus no log"
                                 .into(),
                         );
                         crate::log(
-                            "tuning GPU: sem casamento PCI NVAPI×NVML, escrita desabilitada",
+                            "tuning GPU: sem casamento NVAPI×NVML, escrita desabilitada",
                         );
                     }
                 }
@@ -2135,11 +2405,11 @@ mod win {
                 estado.driver = nvml.driver.clone();
                 estado.mem_offset_mhz = nvml.ler_i32("nvmlDeviceGetMemClkVfOffset");
                 estado.mem_offset_faixa = nvml.mem_faixa();
-                if estado.mem_offset_faixa.is_none() {
-                    estado.avisos.push(
-                        "memória: driver não expôs faixa MinMax — controle desabilitado"
-                            .into(),
-                    );
+                if nvml.mem_faixa_lida().is_none() {
+                    estado.avisos.push(format!(
+                        "memória: driver não expôs faixa MinMax — faixa conservadora {}..{:+} MHz (uso próprio; o driver pode recusar na escrita)",
+                        MEM_OFFSET_CONSERVADOR_MHZ.0, MEM_OFFSET_CONSERVADOR_MHZ.1
+                    ));
                 }
                 match nvml.power_info() {
                     Some((padrao, atual, faixa_pct, _)) => {
@@ -2157,11 +2427,11 @@ mod win {
                 }
                 estado.temp_limit_c = nvml.temp_limiar(5);
                 estado.temp_limit_faixa = nvml.temp_faixa();
-                if estado.temp_limit_faixa.is_none() {
-                    estado.avisos.push(
-                        "temp limit: driver não expôs faixa — controle desabilitado"
-                            .into(),
-                    );
+                if nvml.temp_faixa_lida().is_none() {
+                    estado.avisos.push(format!(
+                        "temp limit: driver não expôs faixa — faixa conservadora {}..{} °C (uso próprio; o driver pode recusar na escrita)",
+                        TEMP_LIMIT_CONSERVADOR_C.0, TEMP_LIMIT_CONSERVADOR_C.1
+                    ));
                 }
                 temp_legivel = nvml.temp_c().is_some();
                 estado.escrita.memoria =
@@ -2457,7 +2727,7 @@ mod win {
                         None => linhas.push(LinhaResultado::erro(
                             "Memória",
                             pedido,
-                            "driver não expôs faixa MinMax da memória — controle desabilitado, nada escrito"
+                            "faixa de memória inválida — nada escrito"
                                 .into(),
                         )),
                         Some(alvo) => {
@@ -2687,7 +2957,7 @@ mod win {
                         None => linhas.push(LinhaResultado::erro(
                             "Temp limit",
                             pedido,
-                            "driver não expôs faixa do temp limit — controle desabilitado, nada escrito"
+                            "faixa de temp limit inválida — nada escrito"
                                 .into(),
                         )),
                         Some(alvo) => {
@@ -3523,6 +3793,78 @@ mod testes {
         // Sem par: não casa.
         assert_eq!(casar_gpu(&[(1, 0)], &[(2, 0)]), None);
         assert_eq!(casar_gpu(&[], &[(1, 0)]), None);
+    }
+
+    #[test]
+    fn casamento_robusto_gpu_unica_e_bus() {
+        let id = |pci, nome: Option<&str>, dev| IdentidadeGpu {
+            pci,
+            nome: nome.map(|n| n.to_string()),
+            device_id: dev,
+        };
+        // Slot NVAPI != device NVML, bus único: casa só-bus.
+        assert_eq!(
+            casar_gpu_robusto(
+                &[id(Some((9, 0)), Some("NVIDIA GeForce RTX 5060"), None)],
+                &[id(Some((9, 0)), Some("NVIDIA GeForce RTX 5060"), None)]
+            ),
+            Some((0, 0, MetodoCasamento::PciExato))
+        );
+        assert_eq!(
+            casar_gpu_robusto(
+                &[id(Some((9, 3)), None, None)],
+                &[id(Some((9, 0)), None, None)]
+            ),
+            Some((0, 0, MetodoCasamento::PciSoBus))
+        );
+        // Sem PCI de um lado, GPU única, mesmo nome normalizado.
+        assert_eq!(
+            casar_gpu_robusto(
+                &[id(None, Some("NVIDIA GeForce RTX 5060"), None)],
+                &[id(Some((9, 0)), Some("GeForce RTX 5060"), None)]
+            ),
+            Some((0, 0, MetodoCasamento::UnicaMesmoNome))
+        );
+        // Mesmo device id vence nome ausente.
+        assert_eq!(
+            casar_gpu_robusto(
+                &[id(None, None, Some(0x2C05_10DE))],
+                &[id(None, None, Some(0x2C05_10DE))]
+            ),
+            Some((0, 0, MetodoCasamento::UnicaMesmoDeviceId))
+        );
+        // Nomes diferentes / multi-GPU ambíguo: não casa.
+        assert_eq!(
+            casar_gpu_robusto(
+                &[id(None, Some("RTX 5060"), None)],
+                &[id(None, Some("RTX 4060"), None)]
+            ),
+            None
+        );
+        assert_eq!(
+            casar_gpu_robusto(
+                &[id(Some((9, 0)), None, None), id(Some((9, 0)), None, None)],
+                &[id(Some((9, 0)), None, None)]
+            ),
+            None
+        );
+        assert_eq!(normalizar_nome_gpu("NVIDIA GeForce RTX 5060"), "rtx 5060");
+    }
+
+    #[test]
+    fn faixa_conservadora_quando_driver_nao_expoe() {
+        assert_eq!(
+            faixa_ou_conservadora(None, MEM_OFFSET_CONSERVADOR_MHZ),
+            (MEM_OFFSET_CONSERVADOR_MHZ, false)
+        );
+        assert_eq!(
+            faixa_ou_conservadora(Some((-500, 3000)), MEM_OFFSET_CONSERVADOR_MHZ),
+            ((-500, 3000), true)
+        );
+        assert_eq!(
+            faixa_ou_conservadora(None, TEMP_LIMIT_CONSERVADOR_C),
+            ((65, 90), false)
+        );
     }
 
     #[test]

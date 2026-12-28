@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.3 — Edição Leandro
+# Lastro Rust 0.9.4 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,27 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.4 — Tuning GPU na RTX 5060 real
+
+- **Print do Leandro (2026-12-28 20:02, PC principal):** a página
+  lia a placa (RTX 5060, driver 621.61, 127 pontos VF, fan
+  50%/1987 RPM, 2647 MHz, 1000 mV, 48 °C), mas três avisos
+  desabilitavam a escrita.
+- **Casamento NVAPI×NVML:** o PCI exato bus/device não casou
+  (o "slot" do NVAPI não é necessariamente o device PCI do
+  NVML, e um lado pode não expor PCI). Agora casa por PCI
+  exato, PCI só-bus único, ou GPU única dos dois lados com
+  mesmo nome/device id — método e valores crus dos dois lados
+  sempre no log. Multi-GPU ambíguo continua sem escrever.
+- **Memória/temp limit:** o driver GeForce não expôs MinMax
+  de memória (tentada também a API nova
+  `nvmlDeviceGetClockOffsets`) nem limiares acústicos do temp
+  limit. Em vez de desabilitar, faixa conservadora dita na
+  tela (memória -1000..+2000 MHz, temp limit 65..90 °C, uso
+  próprio); recusa do driver na escrita aparece como erro.
+- **Portão de release continua:** sem release até a reinspeção
+  externa B1–B9 e o teste manual nos dois PCs.
 
 ## Novidades da 0.9.3 — correção da regressão da 0.9.2
 
