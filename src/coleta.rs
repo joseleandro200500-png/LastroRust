@@ -110,6 +110,8 @@ pub struct Estatico {
     pub cpu_threads: Option<u32>,
     pub ram_total: Option<u64>,
     pub placa_mae: Option<String>,
+    pub sistema_fabricante: Option<String>,
+    pub sistema_modelo: Option<String>,
     pub bios: Option<String>,
     pub sistema: Option<String>,
     pub computador: Option<String>,
@@ -568,6 +570,8 @@ mod win {
                 _ => None,
             }
         };
+        let sistema_fabricante = reg_texto(HKLM, bios_base, "SystemManufacturer");
+        let sistema_modelo = reg_texto(HKLM, bios_base, "SystemProductName");
         let computador = std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty());
         Estatico {
             cpu_nome,
@@ -575,6 +579,8 @@ mod win {
             cpu_threads: threads_logicas(),
             ram_total: memoria().map(|(_, total, _)| total),
             placa_mae,
+            sistema_fabricante,
+            sistema_modelo,
             bios,
             sistema,
             computador,
@@ -1385,6 +1391,8 @@ mod win {
             cpu_threads: None,
             ram_total: None,
             placa_mae: None,
+            sistema_fabricante: None,
+            sistema_modelo: None,
             bios: None,
             sistema: None,
             computador: None,

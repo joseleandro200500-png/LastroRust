@@ -7,9 +7,9 @@
     <RootNamespace>LastroSensores</RootNamespace>
     <LangVersion>7.3</LangVersion>
     <Deterministic>true</Deterministic>
-    <Version>0.8.0</Version>
-    <AssemblyVersion>0.8.0.0</AssemblyVersion>
-    <FileVersion>0.8.0.0</FileVersion>
+    <Version>0.9.0</Version>
+    <AssemblyVersion>0.9.0.0</AssemblyVersion>
+    <FileVersion>0.9.0.0</FileVersion>
     <Company>Muse</Company>
     <Product>Lastro Rust - Sensores</Product>
     <Description>Componente de sensores do Lastro Rust (somente leitura, via LibreHardwareMonitorLib)</Description>

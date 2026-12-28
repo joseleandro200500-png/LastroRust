@@ -4,7 +4,7 @@ pub const ARQUIVOS_SENSORES: &[(&str, &[u8], &str)] = &[
     ("BlackSharp.Core.dll", include_bytes!("../sensores/dist/BlackSharp.Core.dll"), "cafb93afcc8d8a367e21f619673d05c06887d8964867fed1371f02ded1cd3e23"),
     ("DiskInfoToolkit.dll", include_bytes!("../sensores/dist/DiskInfoToolkit.dll"), "1acbf51b3c10c51c986cf43021680d34a2e38d9a5ba652bcfa9a1b5f7fc09800"),
     ("HidSharp.dll", include_bytes!("../sensores/dist/HidSharp.dll"), "d86690efde30ea9179f669320f39148853793b743a98b531afeaf30598e22f54"),
-    ("LastroSensores.exe", include_bytes!("../sensores/dist/LastroSensores.exe"), "8fa1f9a7840e0f4edca76e0feec75b7167226da731dbb25d7ccb7bbad9c627db"),
+    ("LastroSensores.exe", include_bytes!("../sensores/dist/LastroSensores.exe"), "15e46faa675e4ab498b68c64a9268f80be2e6d02f83b9111b912e743868695c3"),
     ("LastroSensores.exe.config", include_bytes!("../sensores/dist/LastroSensores.exe.config"), "435ea23443d8dd98eeb707aad9d3a5c1fe6046f8d76647a44d495d94ea4597ef"),
     ("LibreHardwareMonitorLib.dll", include_bytes!("../sensores/dist/LibreHardwareMonitorLib.dll"), "6ebc194316536ba61af5be24508ad9fcbb2ecc685e716c12e787c79530f66bf0"),
     ("RAMSPDToolkit-NDD.dll", include_bytes!("../sensores/dist/RAMSPDToolkit-NDD.dll"), "b6882354c7c8ec186617e421507743dbfae09c5c1fc24cef76a1d0c0c26651de"),

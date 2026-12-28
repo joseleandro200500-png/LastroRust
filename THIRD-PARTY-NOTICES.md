@@ -103,3 +103,15 @@ IDs/layouts publicados, com crédito aqui e no LEIA-ME. Nenhum binário
 deles é distribuído. MSI Afterburner é marca da MSI; nenhuma
 interface, asset ou marca dele foi copiada — só as funções foram
 recriadas.
+
+## NotebookFanControl / NBFC-Linux — pesquisa, nenhum código copiado
+
+As funções de fan de notebook (0.9.0) são recriação inspirada no
+NotebookFanControl de Stefan Hirschmann
+(<https://github.com/hirschmann/nbfc>, GPL) e no NBFC-Linux
+(<https://github.com/nbfc-linux/nbfc-linux>). Nenhum código nem
+arquivo de configuração deles foi copiado ou é distribuído; a
+pesquisa só constatou quais modelos Dell têm config pública
+(Inspiron 7348/7375, Vostro 3350, XPS M1530) e que o Inspiron 3583
+não tem. NotebookFanControl é nome do projeto original; nenhuma
+interface, asset ou marca foi copiada.

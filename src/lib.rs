@@ -24,6 +24,7 @@
 
 pub mod atualizacao;
 pub mod coleta;
+pub mod notebook_fan;
 pub mod overlay;
 pub mod sensores;
 pub mod tuning;
@@ -220,6 +221,10 @@ pub struct Config {
     /// custar desempenho na tela dele, é um clique).
     #[serde(default = "vidro_liquid_padrao")]
     pub vidro_liquid: bool,
+    /// Fan de notebook estilo NBFC (0.9.0): curva/manual salvos,
+    /// modo somente leitura por padrão; nenhuma escrita em EC.
+    #[serde(default)]
+    pub notebook_fan: notebook_fan::NotebookFanConfig,
 }
 
 fn atualizacao_automatica_padrao() -> bool {
@@ -300,6 +305,7 @@ impl Default for Config {
             atualizacao_automatica: atualizacao_automatica_padrao(),
             tuning: tuning::TuningConfig::default(),
             vidro_liquid: vidro_liquid_padrao(),
+            notebook_fan: notebook_fan::NotebookFanConfig::default(),
         }
     }
 }
@@ -327,6 +333,7 @@ impl Config {
         self.overlay = self.overlay.clone().validada();
         self.fans = self.fans.clone().validada();
         self.tuning = self.tuning.clone().validada();
+        self.notebook_fan = self.notebook_fan.clone().validada();
         self
     }
 
@@ -794,6 +801,7 @@ mod testes {
             atualizacao_automatica: false,
             tuning: tuning::TuningConfig::default(),
             vidro_liquid: false,
+            notebook_fan: notebook_fan::NotebookFanConfig::default(),
         };
         config.overlay.canto = "inferior-direito".into();
         config.overlay.opacidade = 0.5;
@@ -859,6 +867,7 @@ mod testes {
             atualizacao_automatica: true,
             tuning: tuning::TuningConfig::default(),
             vidro_liquid: true,
+            notebook_fan: notebook_fan::NotebookFanConfig::default(),
         }
         .validada();
         assert_eq!(maluca.preco_kwh, 0.0);

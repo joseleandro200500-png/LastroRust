@@ -1,4 +1,4 @@
-# Lastro Rust 0.8.0 — Edição Leandro
+# Lastro Rust 0.9.0 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,22 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.0
+
+- **Fan do notebook estilo NotebookFanControl** (página Fans, bloco
+  próprio): detecção de fabricante/modelo, veredito de suporte, curva
+  temperatura×percentual editável/salvável (monotônica, piso 20%),
+  percentual manual salvável, modos somente leitura/curva/manual e
+  **relatório de descoberta somente leitura** para Downloads.
+- **Limite honesto, pesquisado em 2026-12-28**: NBFC
+  (hirschmann/nbfc) e NBFC-Linux só têm config Dell para Inspiron
+  7348/7375, Vostro 3350 e XPS M1530 — **não há config para o Dell
+  Inspiron 3583** nem Inspiron 15 3000. Em Dell o caminho conhecido é
+  SMM via driver de terceiros (DellFanManagement, GPL-3.0), que não
+  embutimos. Resultado: **nenhuma escrita em EC/SMM** nesta versão;
+  failsafe desenhado (95 °C → 100%, sem leitura → automático) vale
+  quando houver config verificada. Nenhum código/config GPL copiado.
 
 ## Novidades da 0.8.0
 

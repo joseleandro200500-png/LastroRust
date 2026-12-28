@@ -1,4 +1,4 @@
-//! Lastro Rust 0.8.0 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.9.0 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
@@ -267,7 +267,7 @@ impl App {
                 }
             }
             "salvar-config" => {
-                let (overlay_atual, fans_atual, automatica_atual, tuning_atual, vidro_atual) =
+                let (overlay_atual, fans_atual, automatica_atual, tuning_atual, vidro_atual, notebook_atual) =
                     self.compartilhado
                         .lock()
                         .map(|comp| {
@@ -277,6 +277,7 @@ impl App {
                                 comp.config.atualizacao_automatica,
                                 comp.config.tuning.clone(),
                                 comp.config.vidro_liquid,
+                                comp.config.notebook_fan.clone(),
                             )
                         })
                         .unwrap_or_default();
@@ -296,6 +297,7 @@ impl App {
                     vidro_liquid: pedido["vidro_liquid"]
                         .as_bool()
                         .unwrap_or(vidro_atual),
+                    notebook_fan: notebook_atual,
                 }
                 .validada();
                 let vidro_mudou = nova.vidro_liquid != vidro_atual;
@@ -581,6 +583,87 @@ impl App {
                     fans.reaplicar_ao_ativar = reaplicar;
                     fans.permitir_abaixo_do_piso = permitir;
                 });
+            }
+            "notebook-fan-salvar" => {
+                // Perfil NBFC salvo (curva/manual/modo). Guardar nao
+                // e aplicar: nenhuma escrita em EC nesta versao.
+                match serde_json::from_value::<core::notebook_fan::NotebookFanConfig>(
+                    pedido["notebook_fan"].clone(),
+                ) {
+                    Ok(novo) => {
+                        let novo = novo.validada();
+                        core::log(&format!(
+                            "fan notebook: perfil salvo (modo={}, manual={:.0}%, {} pontos)",
+                            novo.modo,
+                            novo.percentual_manual,
+                            novo.curva.len()
+                        ));
+                        if let Ok(mut comp) = self.compartilhado.lock() {
+                            comp.config.notebook_fan = novo;
+                            comp.config = comp.config.clone().validada();
+                            if let Err(erro) =
+                                comp.config.salvar_em(&core::caminho_config())
+                            {
+                                core::log(&format!(
+                                    "salvar perfil fan notebook falhou: {erro}"
+                                ));
+                            }
+                        }
+                        self.aviso(
+                            "Perfil do fan do notebook salvo. Nada foi                              comandado no hardware: sem config verificada                              para este modelo, o modo e somente leitura."
+                                .into(),
+                            false,
+                        );
+                    }
+                    Err(erro) => {
+                        core::log(&format!("perfil fan notebook invalido: {erro}"));
+                        self.aviso("Perfil invalido — nada foi salvo.".into(), true);
+                    }
+                }
+            }
+            "notebook-fan-descoberta" => {
+                // Descoberta somente leitura: relatorio com modelo e
+                // sensores de fan/temperatura ja lidos, para mapear
+                // o modelo juntos. Nenhuma escrita em EC/SMM.
+                core::log("clique: descoberta fan notebook (somente leitura)");
+                let estatico = coleta::estatico();
+                let veredito = core::notebook_fan::veredito(
+                    estatico.sistema_fabricante.as_deref(),
+                    estatico.sistema_modelo.as_deref(),
+                );
+                let downloads = std::env::var("USERPROFILE")
+                    .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+                    .unwrap_or_else(|_| core::pasta_dados());
+                let caminho = downloads.join(format!(
+                    "lastro-rust-fan-notebook-descoberta-{}.txt",
+                    core::carimbo_arquivo(core::agora_unix())
+                ));
+                let texto = format!(
+                    "Lastro Rust {} - descoberta de fan de notebook (somente leitura)\n\
+                     Fabricante: {}\nModelo: {}\nPlaca-mae: {}\nBIOS: {}\n\
+                     CPU: {}\nVeredito: {:?} (escrita em EC: nao habilitada)\n\
+                     Nenhum registrador foi escrito. Envie este arquivo para mapearmos o modelo.\n",
+                    core::VERSAO,
+                    estatico.sistema_fabricante.as_deref().unwrap_or("sem leitura"),
+                    estatico.sistema_modelo.as_deref().unwrap_or("sem leitura"),
+                    estatico.placa_mae.as_deref().unwrap_or("sem leitura"),
+                    estatico.bios.as_deref().unwrap_or("sem leitura"),
+                    estatico.cpu_nome.as_deref().unwrap_or("sem leitura"),
+                    veredito,
+                );
+                match std::fs::write(&caminho, texto) {
+                    Ok(()) => self.aviso(
+                        format!(
+                            "Relatorio de descoberta salvo em {}. Me manda esse arquivo.",
+                            caminho.display()
+                        ),
+                        false,
+                    ),
+                    Err(erro) => self.aviso(
+                        format!("Nao consegui salvar o relatorio: {erro}"),
+                        true,
+                    ),
+                }
             }
             "instalar-pawnio" => {
                 core::log("clique: instalar PawnIO oficial");

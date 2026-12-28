@@ -576,6 +576,35 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         fan só muda no clique)</label>
     </div>
     <div id="f-lista" style="margin-top:14px"></div>
+    <h2>Fan do notebook (estilo NotebookFanControl)</h2>
+    <div class="cartao">
+      <div class="rotulo">Modelo detectado</div>
+      <div class="valor" style="font-size:20px" id="nb-modelo">lendo…</div>
+      <div class="detalhe" id="nb-veredito" style="font-size:13.5px;white-space:pre-line">…</div>
+      <div class="detalhe" style="font-size:13px;margin-top:8px">
+        Curva temperatura × percentual (editável e salvável) e percentual
+        manual ficam guardados neste PC. <b>Nada é escrito no controlador
+        do notebook</b> sem config verificada para o modelo exato — escrever
+        registrador no chute pode travar o fan. Failsafe desenhado: CPU a
+        95&nbsp;°C força 100%; sem leitura de temperatura, volta ao automático.</div>
+      <div id="nb-curva" style="margin-top:10px"></div>
+      <label class="interruptor">Percentual manual
+        <input type="range" id="nb-manual" min="20" max="100" step="1" value="60">
+        <b id="nb-manual-valor">60%</b></label>
+      <label class="interruptor">Modo
+        <select id="nb-modo">
+          <option value="leitura">Somente leitura (observar)</option>
+          <option value="curva">Curva por temperatura</option>
+          <option value="manual">Manual</option>
+        </select></label>
+      <div class="linha-botoes">
+        <button class="acao" id="nb-salvar">Salvar perfil</button>
+        <button class="acao secundario" id="nb-descoberta">Gerar relatório de descoberta (somente leitura)</button>
+      </div>
+      <div class="detalhe" style="font-size:13px">O relatório vai para a pasta
+        Downloads com modelo/placa/BIOS detectados, sem escrever nada no
+        hardware — é o que permite mapear o modelo com segurança.</div>
+    </div>
     <p class="nota"><b>Proteções, sem letra miúda:</b> o slider não desce abaixo de
       20% sem a marca acima; <b>fechar o programa, desativar os sensores ou
       encerrar a sessão devolve todos os fans comandados ao automático</b> antes
@@ -959,6 +988,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       administrador nem driver; os sensores completos pedem, só no clique.</p>
     <h2>O que esta versão faz</h2>
     <ul class="lista">
+      <li><b>Fan do notebook estilo NotebookFanControl</b> (0.9.0): detecção
+        de modelo, curva temperatura×percentual e percentual manual salváveis,
+        modo somente leitura e relatório de descoberta. Pesquisa de
+        2026-12-28: não há config conhecida para Dell Inspiron 3583 no
+        NBFC/NBFC-Linux, então <b>nenhum registrador é escrito no chute</b>;</li>
       <li><b>Liquid Glass</b> (0.8.0): fundo acrílico do Windows 11 e painéis de
         vidro fosco com auroras atrás; desligável em Configurações → Aparência,
         voltando ao visual opaco anterior. Windows sem acrílico mantém o vidro
@@ -1239,6 +1273,7 @@ window.__estado = function(e){
   }
   renderSensores(SEN);
   renderFans(SEN, e.config.fans);
+  renderNotebookFan(e.config.notebook_fan);
   renderOverlay(SEN.overlay, e.config.overlay);
 
   // energia
@@ -1330,7 +1365,42 @@ window.__estatico = function(s){
   $("pecas-sistema").textContent = [s.sistema, s.computador].filter(Boolean).join(" · ") ||
       "Sistema sem leitura no registro.";
   renderPecas(true);
+  renderNotebookFan(ultimoEstado&&ultimoEstado.config?ultimoEstado.config.notebook_fan:null);
 };
+let nbPreenchido=false;
+function renderNotebookFan(CFG){
+  const s=ultimoEstatico||{};
+  const modelo=[s.sistema_fabricante,s.sistema_modelo].filter(Boolean).join(" ");
+  $("nb-modelo").textContent=modelo||"sem leitura de modelo";
+  const conhecidos=["inspiron 7348","inspiron 7375","vostro 3350","xps m1530"];
+  const m=(s.sistema_modelo||"").toLowerCase();
+  $("nb-veredito").textContent=!m
+    ? "Modelo não detectado: somente leitura, nenhuma escrita."
+    : conhecidos.some(c=>m.includes(c))
+      ? "Existe config pública conhecida para este modelo na comunidade NBFC, mas a escrita ainda não está habilitada nesta versão (falta caminho de acesso verificado sem driver novo). Curva e perfil podem ser preparados e salvos."
+      : "Sem config conhecida para este modelo no NotebookFanControl/NBFC-Linux (conferido em 2026-12-28: só Inspiron 7348/7375, Vostro 3350 e XPS M1530 têm config Dell). Por segurança: somente leitura e descoberta — nenhum registrador é escrito no chute.";
+  if(CFG&&!nbPreenchido){
+    nbPreenchido=true;
+    $("nb-manual").value=CFG.percentual_manual||60;
+    $("nb-manual-valor").textContent=Math.round(CFG.percentual_manual||60)+"%";
+    $("nb-modo").value=CFG.modo||"leitura";
+    $("nb-curva").innerHTML=(CFG.curva||[]).map((p,i)=>
+      '<label class="interruptor">Ponto '+(i+1)+
+      ' <input type="number" class="nb-temp" min="30" max="105" value="'+p.temp_c+'"> °C → '+
+      '<input type="number" class="nb-pct" min="20" max="100" value="'+p.percentual+'"> %</label>'
+    ).join("");
+  }
+}
+$("nb-manual").addEventListener("input",e=>{$("nb-manual-valor").textContent=e.target.value+"%";});
+$("nb-salvar").addEventListener("click",()=>{
+  const temps=[...document.querySelectorAll(".nb-temp")];
+  const pcts=[...document.querySelectorAll(".nb-pct")];
+  enviar({cmd:"notebook-fan-salvar",notebook_fan:{
+    curva:temps.map((t,i)=>({temp_c:Number(t.value),percentual:Number(pcts[i].value)})),
+    percentual_manual:Number($("nb-manual").value),
+    modo:$("nb-modo").value}});
+});
+$("nb-descoberta").addEventListener("click",()=>enviar({cmd:"notebook-fan-descoberta"}));
 
 // ---- peças estilo HWiNFO: árvore à esquerda, Característica|Descrição ----
 // Só entra categoria com dado real detectado; sem leitura, fora da árvore.
