@@ -26,6 +26,7 @@ pub mod atualizacao;
 pub mod coleta;
 pub mod notebook_fan;
 pub mod overlay;
+pub mod pagina;
 pub mod sensores;
 pub mod tuning;
 #[allow(dead_code)]

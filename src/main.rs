@@ -1,4 +1,4 @@
-//! Lastro Rust 0.9.1 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.9.2 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
@@ -261,23 +261,11 @@ fn nonce_confere(esperado: &str, recebido: Option<&str>) -> bool {
         == 0
 }
 
-/// Origem esperada da página embutida: o wry carrega o HTML com
-/// NavigateToString, cuja origem é about:blank (fragmento de
-/// âncora permitido). Qualquer outra origem é recusada.
-#[cfg(windows)]
-fn origem_pagina_valida(uri: &str) -> bool {
-    let minuscula = uri.to_ascii_lowercase();
-    minuscula == "about:blank"
-        || minuscula
-            .strip_prefix("about:blank#")
-            .map(|fragmento| {
-                !fragmento.is_empty()
-                    && fragmento
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
-            })
-            .unwrap_or(false)
-}
+/// Origem da página embutida: ver `core::pagina`. A 0.9.1
+/// supôs `about:blank` e recusou a própria página, que o
+/// WebView2 reporta como `data:text/html;...;base64,...`
+/// (regressão corrigida na 0.9.2 aceitando só a URI exata da
+/// página gerada nesta sessão).
 
 /// Confirmação NATIVA (MessageBox do Windows) para comandos
 /// críticos (0.9.1): confirmação só em JS não conta como barreira.
@@ -1717,13 +1705,27 @@ fn instalar_panic_hook() {
     }));
 }
 
+/// Resultado da checagem de instância única: "já existe" e
+/// "não consegui criar o mutex" são coisas diferentes e a
+/// mensagem para ele também (0.9.2).
+#[cfg(windows)]
+enum InstanciaUnica {
+    /// Somos a única cópia; segue.
+    Livre,
+    /// Outra cópia já está aberta.
+    JaAberta,
+    /// CreateMutexW falhou nos dois nomes; não dá para afirmar
+    /// que já existe outra cópia.
+    Falhou,
+}
+
 /// Instância única: duas cópias gravando o mesmo histórico, não.
 /// Nome em Global\ (0.9.1) para valer entre sessões do Windows;
 /// se a política do PC negar criar objeto global sem admin, cai
 /// para o nome local da sessão (comportamento anterior) em vez de
 /// impedir o programa de abrir.
 #[cfg(windows)]
-fn garantir_instancia_unica() -> bool {
+fn garantir_instancia_unica() -> InstanciaUnica {
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(
@@ -1750,24 +1752,30 @@ fn garantir_instancia_unica() -> bool {
                     "instância única: Global\\ negado neste PC; usando                      mutex da sessão",
                 );
             }
-            return erro != 183; // ERROR_ALREADY_EXISTS
+            // ERROR_ALREADY_EXISTS = 183
+            return if erro == 183 {
+                InstanciaUnica::JaAberta
+            } else {
+                InstanciaUnica::Livre
+            };
         }
         core::log(&format!(
             "instância única: CreateMutexW({nome_texto}) falhou (código {erro})"
         ));
     }
-    false
+    InstanciaUnica::Falhou
 }
 
 #[cfg(windows)]
 fn main() {
-    // Log desde a primeira instrução.
+    // Panic hook ANTES do primeiro log (0.9.2): panic dentro da
+    // primeira escrita de log não pode fechar em silêncio.
+    instalar_panic_hook();
     core::log(&format!(
         "Lastro Rust {} iniciado (log em {})",
         core::VERSAO,
         core::caminho_log().display()
     ));
-    instalar_panic_hook();
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(executar)) {
         core::log(&format!(
             "programa encerrado por erro interno: {}",
@@ -1825,13 +1833,32 @@ fn aguardar_pid_anterior() {
 #[cfg(windows)]
 fn executar() {
     aguardar_pid_anterior();
-    if !garantir_instancia_unica() {
-        core::log("já existe um Lastro Rust aberto; esta cópia fecha");
-        caixa_de_erro(
-            "Lastro Rust",
-            "O Lastro Rust já está aberto. Use a janela que já está aberta.",
-        );
-        return;
+    match garantir_instancia_unica() {
+        InstanciaUnica::Livre => {}
+        InstanciaUnica::JaAberta => {
+            core::log("já existe um Lastro Rust aberto; esta cópia fecha");
+            caixa_de_erro(
+                "Lastro Rust",
+                "O Lastro Rust já está aberto. Use a janela que já está aberta.",
+            );
+            return;
+        }
+        InstanciaUnica::Falhou => {
+            // Não é "já está aberto": não conseguimos nem criar o
+            // mutex. Abrir mesmo assim arriscaria duas cópias no
+            // mesmo histórico; fechar dizendo a verdade.
+            core::log(
+                "instância única: não consegui criar o mutex; esta cópia fecha",
+            );
+            caixa_de_erro(
+                "Lastro Rust",
+                "Não consegui verificar se o Lastro Rust já está aberto \
+                 (o Windows recusou criar o mutex de instância única; \
+                 detalhe no log.txt). Feche qualquer cópia aberta e \
+                 tente de novo.",
+            );
+            return;
+        }
     }
     let dados_dir = core::pasta_dados();
     let _ = std::fs::create_dir_all(&dados_dir);
@@ -1902,6 +1929,12 @@ fn executar() {
     let html = ui::HTML
         .replace("__VERSAO__", core::VERSAO)
         .replace("__NONCE_IPC__", &nonce_ipc);
+    // URI exata que o WebView2 reporta para esta página
+    // (data:...;base64,...). Navegação e IPC só aceitam ela
+    // (com âncora opcional); o nonce continua obrigatório no
+    // corpo de cada comando.
+    let uri_pagina = core::pagina::uri_pagina_embutida(&html);
+    let uri_pagina_ipc = uri_pagina.clone();
     let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
         .with_html(html)
         // Transparente para o acrílico do DWM aparecer atrás do
@@ -1933,11 +1966,16 @@ fn executar() {
                         core::log(&format!("IPC recusado: {motivo}"));
                     }
                 };
-                // Origem: só a página embutida (about:blank).
-                if !origem_pagina_valida(&requisicao.uri().to_string()) {
+                // Origem: só a página embutida exata desta sessão.
+                if !core::pagina::origem_pagina_valida(
+                    &requisicao.uri().to_string(),
+                    &uri_pagina_ipc,
+                ) {
                     recusar(&format!(
-                        "origem inesperada {:?}",
-                        requisicao.uri().to_string()
+                        "origem inesperada {}",
+                        core::pagina::resumir_uri_log(
+                            &requisicao.uri().to_string()
+                        )
                     ));
                     return;
                 }
@@ -1970,12 +2008,17 @@ fn executar() {
                     .send_event(Evento::Pagina(requisicao.body().clone()));
             }
         })
-        .with_navigation_handler(|url| {
-            // Só a página interna (about:blank do NavigateToString).
-            // data:/http:/file:/qualquer outro esquema: recusado.
-            let permitido = origem_pagina_valida(&url);
+        .with_navigation_handler(move |url| {
+            // Só a página embutida exata desta sessão (URI data:
+            // gerada pelo próprio app). Qualquer outro data:,
+            // http:, file:, about:blank etc.: recusado.
+            let permitido =
+                core::pagina::origem_pagina_valida(&url, &uri_pagina);
             if !permitido {
-                core::log(&format!("navegação recusada: {url}"));
+                core::log(&format!(
+                    "navegação recusada: {}",
+                    core::pagina::resumir_uri_log(&url)
+                ));
             }
             permitido
         })

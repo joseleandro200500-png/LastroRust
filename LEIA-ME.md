@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.1 — Edição Leandro
+# Lastro Rust 0.9.2 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,29 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.2 — correção da regressão da 0.9.1
+
+- **Regressão da 0.9.1 (bug nosso, provado no log do notebook em
+  2026-12-28 17:56):** a correção B4 apertou a navegação para só
+  `about:blank`, supondo que era essa a origem da página embutida.
+  Não é: o wry carrega o HTML com `NavigateToString`, mas o WebView2
+  reporta a navegação como `data:text/html;charset=utf-8;base64,...`.
+  O programa recusou a **própria página** e abriu transparente/vazio;
+  o instalador idem. A 0.9.1 não abre nem instala — não use.
+- **Correção:** navegação e IPC aceitam somente a URI **exata** da
+  página gerada pelo app nesta sessão (HTML já com versão e nonce),
+  com fragmento de âncora opcional. Qualquer outro `data:`, `http:`,
+  `file:`, `about:blank` etc. continua recusado; nonce do IPC e CSP
+  do B4 permanecem. Log não despeja mais URI inteira (esquema +
+  começo + tamanho).
+- **Bônus:** instalador enxerga o app aberto pelos mutexes `Global\`,
+  `Local\` e nome antigo; manifesto Windows de verdade nos dois
+  executáveis (asInvoker, DPI PerMonitorV2, longPath); panic hook
+  antes do primeiro log; mensagem de instância única separa "já está
+  aberto" de "não consegui criar o mutex".
+- **Portão de release continua:** sem release até a reinspeção
+  externa B1–B9 e o teste manual nos dois PCs.
 
 ## Novidades da 0.9.1 — correções da inspeção externa (sem função nova)
 

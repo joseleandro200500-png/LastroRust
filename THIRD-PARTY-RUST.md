@@ -1,4 +1,4 @@
-# Crates Rust de terceiros — Lastro Rust 0.9.1
+# Crates Rust de terceiros — Lastro Rust 0.9.2
 
 Gerado de `cargo metadata --locked` (Cargo.lock versionado). Cada crate
 mantem sua licenca; os textos completos das licencas usadas estao em

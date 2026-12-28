@@ -164,6 +164,79 @@ fn cabecalho_pe_valido(inicio: &[u8], tamanho_total: u64) -> bool {
         && &inicio[e_lfanew as usize..e_lfanew as usize + 4] == b"PE\0\0"
 }
 
+/// Origem da página embutida — espelho de `src/pagina.rs` do
+/// programa (o instalador não depende da biblioteca). O wry
+/// carrega o HTML com `NavigateToString`, mas o WebView2
+/// reporta a navegação como
+/// `data:text/html;charset=utf-8;base64,...`, não `about:blank`:
+/// a 0.9.1 recusou a própria página e abriu vazia (regressão
+/// corrigida na 0.9.2). Só a URI exata da página gerada nesta
+/// sessão passa, com âncora opcional; qualquer outro `data:`,
+/// `http:`, `file:`, `about:blank` etc. continua recusado.
+fn base64_padrao(dados: &[u8]) -> String {
+    const ALFABETO: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut saida = String::with_capacity(dados.len().div_ceil(3) * 4);
+    for pedaco in dados.chunks(3) {
+        let b = [
+            pedaco[0] as u32,
+            *pedaco.get(1).unwrap_or(&0) as u32,
+            *pedaco.get(2).unwrap_or(&0) as u32,
+        ];
+        let trio = (b[0] << 16) | (b[1] << 8) | b[2];
+        saida.push(ALFABETO[(trio >> 18) as usize & 63] as char);
+        saida.push(ALFABETO[(trio >> 12) as usize & 63] as char);
+        saida.push(if pedaco.len() > 1 {
+            ALFABETO[(trio >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        saida.push(if pedaco.len() > 2 {
+            ALFABETO[trio as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    saida
+}
+
+fn uri_pagina_embutida(html: &str) -> String {
+    format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        base64_padrao(html.as_bytes())
+    )
+}
+
+fn origem_pagina_valida(uri: &str, uri_esperada: &str) -> bool {
+    if uri == uri_esperada {
+        return true;
+    }
+    match uri.strip_prefix(uri_esperada) {
+        Some(fragmento) => match fragmento.strip_prefix('#') {
+            Some(ancora) => ancora
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Resumo seguro de URI para o log: nunca a URI inteira.
+fn resumir_uri_log(uri: &str) -> String {
+    let esquema = uri
+        .split(':')
+        .next()
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        })
+        .unwrap_or("sem-esquema");
+    let comeco: String = uri.chars().take(80).collect();
+    format!("{esquema}: {comeco}… ({} caracteres)", uri.chars().count())
+}
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("O instalador do Lastro Rust é para Windows.");
@@ -558,17 +631,25 @@ fn programa_aberto() -> bool {
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    let nome: Vec<u16> = "LastroRust-Edicao-Leandro"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, nome.as_ptr()) };
-    if handle.is_null() {
-        false
-    } else {
-        unsafe { CloseHandle(handle) };
-        true
+    // O programa 0.9.1+ segura Global\ (com reserva Local\);
+    // versões antigas seguravam o nome puro da sessão. Testar
+    // os três, senão o instalador não enxerga o app aberto.
+    for nome_texto in [
+        "Global\\LastroRust-Edicao-Leandro",
+        "Local\\LastroRust-Edicao-Leandro",
+        "LastroRust-Edicao-Leandro",
+    ] {
+        let nome: Vec<u16> = nome_texto
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, nome.as_ptr()) };
+        if !handle.is_null() {
+            unsafe { CloseHandle(handle) };
+            return true;
+        }
     }
+    false
 }
 
 #[cfg(windows)]
@@ -2328,18 +2409,8 @@ fn atualizar_silencioso() -> i32 {
 
 #[cfg(windows)]
 fn main() {
-    if std::env::args().any(|a| a == "--limpeza-final") {
-        std::process::exit(limpeza_final());
-    }
-    if std::env::args().any(|a| a == "--atualizar") {
-        std::process::exit(atualizar_silencioso());
-    }
-    let desinstalar_modo = std::env::args().any(|a| a == "--desinstalar");
-    registrar_log(if desinstalar_modo {
-        "janela de desinstalação aberta"
-    } else {
-        "janela de instalação aberta"
-    });
+    // Panic hook ANTES de qualquer log ou trabalho (0.9.2):
+    // panic no primeiro registrar_log não fecha em silêncio.
     std::panic::set_hook(Box::new(|info| {
         let mensagem = info
             .payload()
@@ -2358,6 +2429,18 @@ fn main() {
             true,
         );
     }));
+    if std::env::args().any(|a| a == "--limpeza-final") {
+        std::process::exit(limpeza_final());
+    }
+    if std::env::args().any(|a| a == "--atualizar") {
+        std::process::exit(atualizar_silencioso());
+    }
+    let desinstalar_modo = std::env::args().any(|a| a == "--desinstalar");
+    registrar_log(if desinstalar_modo {
+        "janela de desinstalação aberta"
+    } else {
+        "janela de instalação aberta"
+    });
     janela::executar(desinstalar_modo);
 }
 
@@ -2420,15 +2503,36 @@ mod janela {
         let _ = std::fs::create_dir_all(&perfil);
         let mut contexto = WebContext::new(Some(perfil));
         let proxy_pagina = proxy.clone();
+        let pagina_html = html(desinstalar_modo, webview2_ok);
+        // URI exata que o WebView2 reporta para esta página
+        // (data:...;base64,...); navegação e IPC só aceitam ela.
+        let uri_pagina = uri_pagina_embutida(&pagina_html);
+        let uri_pagina_ipc = uri_pagina.clone();
         let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
-            .with_html(html(desinstalar_modo, webview2_ok))
+            .with_html(pagina_html)
             .with_bounds(Rect::default())
             .with_ipc_handler(move |requisicao| {
+                if !origem_pagina_valida(
+                    &requisicao.uri().to_string(),
+                    &uri_pagina_ipc,
+                ) {
+                    registrar_log(&format!(
+                        "IPC recusado: origem inesperada {}",
+                        resumir_uri_log(&requisicao.uri().to_string())
+                    ));
+                    return;
+                }
                 let _ = proxy_pagina.send_event(Evento::Pagina(requisicao.body().clone()));
             })
-            .with_navigation_handler(|url| {
-                let minuscula = url.to_ascii_lowercase();
-                minuscula == "about:blank"
+            .with_navigation_handler(move |url| {
+                let permitido = origem_pagina_valida(&url, &uri_pagina);
+                if !permitido {
+                    registrar_log(&format!(
+                        "navegação recusada: {}",
+                        resumir_uri_log(&url)
+                    ));
+                }
+                permitido
             })
             .build_as_child(&janela)
         {
@@ -2698,6 +2802,23 @@ window.__fim=function(r){{
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn pagina_embutida_exata() {
+        // Regressão 0.9.1: WebView2 reporta data:...;base64,...,
+        // não about:blank. Só a página exata da sessão passa.
+        let esperada = uri_pagina_embutida("<html>instalar</html>");
+        assert!(origem_pagina_valida(&esperada, &esperada));
+        assert!(origem_pagina_valida(&format!("{esperada}#"), &esperada));
+        assert!(!origem_pagina_valida("about:blank", &esperada));
+        assert!(!origem_pagina_valida(
+            &uri_pagina_embutida("<html>outra</html>"),
+            &esperada
+        ));
+        assert!(!origem_pagina_valida("https://exemplo.com/", &esperada));
+        assert!(!origem_pagina_valida("file:///C:/x", &esperada));
+        assert!(resumir_uri_log(&esperada).chars().count() < 140);
+    }
 
     #[test]
     fn comparacao_para_downgrade() {
