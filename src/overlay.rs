@@ -1,4 +1,4 @@
-//! Overlay completo tipo RivaTuner (0.5.1) — lógica pura.
+//! Overlay completo tipo RivaTuner (0.6.0) — lógica pura.
 //!
 //! Sem injeção no jogo, sem hook, sem limitador de FPS. Quem mede
 //! os quadros é o PresentMon oficial da Intel (MIT, binário de

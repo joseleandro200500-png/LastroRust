@@ -1,4 +1,4 @@
-//! Componente elevado opcional (0.5.1): sensores completos +
+//! Componente elevado opcional (0.6.0): sensores completos +
 //! overlay tipo RivaTuner, um UAC só para os dois.
 //!
 //! A interface e o núcleo do Lastro Rust são Rust original. Para ler
@@ -36,8 +36,20 @@ pub struct Sensor {
     pub nome: String,
     pub tipo: String,
     pub valor: Option<f64>,
+    /// Mínimo/máximo/média da sessão (desde a ativação ou do
+    /// último "zerar estatísticas"), calculados aqui no app —
+    /// página Sensores estilo HWiNFO (0.6.0). Sem leitura
+    /// numérica, tudo None e a página mostra "—".
     pub min: Option<f64>,
     pub max: Option<f64>,
+    #[serde(default)]
+    pub media: Option<f64>,
+    /// O valor atual acabou de virar o novo mínimo/máximo da
+    /// sessão (destaque na tabela). Primeira amostra não destaca.
+    #[serde(default)]
+    pub novo_min: bool,
+    #[serde(default)]
+    pub novo_max: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +127,96 @@ pub fn aviso_puladas(puladas: &[HardwarePulado]) -> Option<String> {
         "⚠ {} {verbo} nesta sessão — o resto dos sensores segue normal.",
         nomes.join(", ")
     ))
+}
+
+/// Estatística de sessão de um sensor (0.6.0, colunas
+/// Mínimo/Máximo/Média estilo HWiNFO): média simples de todas as
+/// amostras desde a ativação ou do último zerar. Só vive na
+/// sessão — nada é gravado em disco.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EstatisticaSensor {
+    pub min: f64,
+    pub max: f64,
+    pub soma: f64,
+    pub amostras: u64,
+}
+
+impl EstatisticaSensor {
+    pub fn media(&self) -> f64 {
+        self.soma / self.amostras.max(1) as f64
+    }
+}
+
+/// Acumulador das estatísticas de todos os sensores do quadro.
+/// A chave é hardware + tipo + nome + ocorrência (dois sensores
+/// com o mesmo nome/tipo na mesma peça não se misturam).
+#[derive(Debug, Clone, Default)]
+pub struct EstatisticasSensores {
+    mapa: std::collections::HashMap<String, EstatisticaSensor>,
+}
+
+impl EstatisticasSensores {
+    pub fn nova() -> Self {
+        EstatisticasSensores::default()
+    }
+
+    /// Zera tudo (botão do relógio na página Sensores): a próxima
+    /// amostra de cada sensor recomeça a estatística.
+    pub fn zerar(&mut self) {
+        self.mapa.clear();
+    }
+
+    pub fn quantos(&self) -> usize {
+        self.mapa.len()
+    }
+
+    /// Registra o quadro inteiro e preenche min/max/media/
+    /// novo_min/novo_max de cada sensor no lugar. Sensor sem
+    /// leitura numérica não acumula e fica com tudo None.
+    pub fn registrar_quadro(&mut self, quadro: &mut Quadro) {
+        for hardware in &mut quadro.hardware {
+            let mut ocorrencias: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for sensor in &mut hardware.sensores {
+                let base = format!(
+                    "{}|{}|{}|{}",
+                    hardware.id, hardware.nome, sensor.tipo, sensor.nome
+                );
+                let ocorrencia = {
+                    let contador = ocorrencias.entry(base.clone()).or_insert(0);
+                    let atual = *contador;
+                    *contador += 1;
+                    atual
+                };
+                let Some(valor) = sensor.valor.filter(|v| v.is_finite()) else {
+                    sensor.min = None;
+                    sensor.max = None;
+                    sensor.media = None;
+                    sensor.novo_min = false;
+                    sensor.novo_max = false;
+                    continue;
+                };
+                let chave = format!("{base}|{ocorrencia}");
+                let estatistica =
+                    self.mapa.entry(chave).or_insert(EstatisticaSensor {
+                        min: valor,
+                        max: valor,
+                        soma: 0.0,
+                        amostras: 0,
+                    });
+                let primeira = estatistica.amostras == 0;
+                sensor.novo_min = !primeira && valor < estatistica.min;
+                sensor.novo_max = !primeira && valor > estatistica.max;
+                estatistica.min = estatistica.min.min(valor);
+                estatistica.max = estatistica.max.max(valor);
+                estatistica.soma += valor;
+                estatistica.amostras += 1;
+                sensor.min = Some(estatistica.min);
+                sensor.max = Some(estatistica.max);
+                sensor.media = Some(estatistica.media());
+            }
+        }
+    }
 }
 
 /// Tipos de sensor aceitos na árvore de leitura (os da
@@ -237,8 +339,15 @@ pub fn validar_quadro(texto: &str) -> Result<Quadro, String> {
                 sensores.push(Sensor {
                     nome: nome_s,
                     valor: valor_valido(&tipo_s, sensor["valor"].as_f64()),
-                    min: valor_valido(&tipo_s, sensor["min"].as_f64()),
-                    max: valor_valido(&tipo_s, sensor["max"].as_f64()),
+                    // Mín/máx do motor são ignorados: as
+                    // estatísticas da página são as da sessão,
+                    // calculadas em EstatisticasSensores (0.6.0),
+                    // para o "zerar" valer de verdade.
+                    min: None,
+                    max: None,
+                    media: None,
+                    novo_min: false,
+                    novo_max: false,
                     tipo: tipo_s,
                 });
             }
@@ -1075,6 +1184,10 @@ mod win {
         pub cpu_watts: Option<f64>,
         pub cpu_clock_mhz: Option<f64>,
         pub quadro: Option<Quadro>,
+        /// Estatísticas Mín/Máx/Média da sessão (0.6.0); não vai
+        /// para a página — os valores já vão dentro do quadro.
+        #[serde(skip)]
+        pub estatisticas: EstatisticasSensores,
         /// Último resultado de comando de fan (página Fans).
         pub fan_aviso: Option<String>,
         pub fan_aviso_erro: bool,
@@ -1096,6 +1209,7 @@ mod win {
                 cpu_watts: None,
                 cpu_clock_mhz: None,
                 quadro: None,
+                estatisticas: EstatisticasSensores::nova(),
                 fan_aviso: None,
                 fan_aviso_erro: false,
                 overlay: OverlayVisivel::default(),
@@ -1191,6 +1305,26 @@ mod win {
         pub fn fan_auto_todos(&self) {
             let _ = self.tx.send(Comando::FanAutoTodos);
         }
+        /// Zera Mín/Máx/Média da sessão (botão na página
+        /// Sensores). O quadro atual também perde as estatísticas
+        /// para a tela não mostrar número velho até o próximo.
+        pub fn zerar_estatisticas(&self) {
+            if let Ok(mut comp) = self.estado.lock() {
+                comp.estatisticas.zerar();
+                if let Some(quadro) = comp.quadro.as_mut() {
+                    for hardware in &mut quadro.hardware {
+                        for sensor in &mut hardware.sensores {
+                            sensor.min = None;
+                            sensor.max = None;
+                            sensor.media = None;
+                            sensor.novo_min = false;
+                            sensor.novo_max = false;
+                        }
+                    }
+                }
+            }
+            crate::log("sensores: estatísticas da sessão zeradas pelo usuário");
+        }
         pub fn encerrar(&self) {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             if self.tx.send(Comando::Encerrar(tx)).is_ok() {
@@ -1226,6 +1360,9 @@ mod win {
                     || comp.estado == EstadoSensores::Erro
                 {
                     comp.quadro = None;
+                    // Sessão acabou: estatística não atravessa
+                    // para a próxima ativação.
+                    comp.estatisticas.zerar();
                 }
             }
         }
@@ -2595,7 +2732,7 @@ mod win {
             return;
         }
         match validar_quadro(texto) {
-            Ok(quadro) => {
+            Ok(mut quadro) => {
                 let agora = sessao.agora_ms();
                 let primeiro = !sessao.prazos.primeiro_quadro_recebido();
                 sessao.prazos.registrar_quadro(agora);
@@ -2620,6 +2757,12 @@ mod win {
                 }
                 if let Ok(mut comp) = estado.lock() {
                     let primeira = comp.estado != EstadoSensores::Ativo;
+                    if primeira {
+                        // Estatística é da sessão: ativação nova
+                        // começa do zero (0.6.0).
+                        comp.estatisticas.zerar();
+                    }
+                    comp.estatisticas.registrar_quadro(&mut quadro);
                     comp.estado = EstadoSensores::Ativo;
                     comp.mensagem = format!(
                         "Sensores completos ativos: {} peças lidas, \
@@ -3464,6 +3607,71 @@ mod testes {
         assert_eq!(cpu.sensores[3].valor, None);
         assert_eq!(selecionar_temp_cpu(&quadro), Some(64.0));
         assert_eq!(selecionar_potencia_cpu(&quadro), Some(88.2));
+    }
+
+    #[test]
+    fn estatisticas_min_max_media_e_destaque() {
+        let mut stats = EstatisticasSensores::nova();
+        let mut quadro = quadro_exemplo();
+        // Primeira amostra: min=max=média=valor, sem destaque.
+        stats.registrar_quadro(&mut quadro);
+        let pacote = &quadro.hardware[0].sensores[1];
+        assert_eq!(pacote.min, Some(64.0));
+        assert_eq!(pacote.max, Some(64.0));
+        assert_eq!(pacote.media, Some(64.0));
+        assert!(!pacote.novo_min && !pacote.novo_max);
+        // Sensor sem leitura numérica não inventa estatística.
+        let maluco = &quadro.hardware[0].sensores[3];
+        assert_eq!(maluco.min, None);
+        assert_eq!(maluco.media, None);
+        // Sobe: novo máximo destacado, média simples da sessão.
+        quadro.hardware[0].sensores[1].valor = Some(80.0);
+        stats.registrar_quadro(&mut quadro);
+        let pacote = &quadro.hardware[0].sensores[1];
+        assert_eq!(pacote.min, Some(64.0));
+        assert_eq!(pacote.max, Some(80.0));
+        assert_eq!(pacote.media, Some(72.0));
+        assert!(pacote.novo_max && !pacote.novo_min);
+        // Desce abaixo do mínimo: novo mínimo destacado.
+        quadro.hardware[0].sensores[1].valor = Some(50.0);
+        stats.registrar_quadro(&mut quadro);
+        let pacote = &quadro.hardware[0].sensores[1];
+        assert_eq!(pacote.min, Some(50.0));
+        assert_eq!(pacote.max, Some(80.0));
+        assert!((pacote.media.unwrap() - 194.0 / 3.0).abs() < 1e-9);
+        assert!(pacote.novo_min && !pacote.novo_max);
+        // Valor dentro da faixa não destaca.
+        quadro.hardware[0].sensores[1].valor = Some(60.0);
+        stats.registrar_quadro(&mut quadro);
+        let pacote = &quadro.hardware[0].sensores[1];
+        assert!(!pacote.novo_min && !pacote.novo_max);
+    }
+
+    #[test]
+    fn estatisticas_zerar_recomeca_e_nomes_iguais_nao_misturam() {
+        let mut stats = EstatisticasSensores::nova();
+        let mut quadro = validar_quadro(
+            r#"{"tipo":"sensores","seq":1,"hardware":[
+              {"nome":"Placa","tipo":"SuperIO","id":"/lpc/0","sensores":[
+                {"nome":"Temperature #1","tipo":"Temperature","valor":40},
+                {"nome":"Temperature #1","tipo":"Temperature","valor":90}
+              ]}]}"#,
+        )
+        .unwrap();
+        stats.registrar_quadro(&mut quadro);
+        assert_eq!(stats.quantos(), 2);
+        assert_eq!(quadro.hardware[0].sensores[0].media, Some(40.0));
+        assert_eq!(quadro.hardware[0].sensores[1].media, Some(90.0));
+        // Zerar: próxima amostra é a primeira de novo.
+        stats.zerar();
+        assert_eq!(stats.quantos(), 0);
+        quadro.hardware[0].sensores[0].valor = Some(55.0);
+        stats.registrar_quadro(&mut quadro);
+        let primeiro = &quadro.hardware[0].sensores[0];
+        assert_eq!(primeiro.min, Some(55.0));
+        assert_eq!(primeiro.max, Some(55.0));
+        assert_eq!(primeiro.media, Some(55.0));
+        assert!(!primeiro.novo_min && !primeiro.novo_max);
     }
 
     #[test]

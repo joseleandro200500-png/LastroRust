@@ -1,4 +1,4 @@
-//! Instalador do Lastro Rust 0.5.1 — Edição Leandro.
+//! Instalador do Lastro Rust 0.6.0 — Edição Leandro.
 //!
 //! Sem administrador: instala em %LOCALAPPDATA%\Programs\LastroRust,
 //! cria atalhos (Menu Iniciar e, se ele quiser, Área de Trabalho),

@@ -1,4 +1,4 @@
-# Lastro Rust 0.5.1 — Edição Leandro
+# Lastro Rust 0.6.0 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,28 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.6.0
+
+- **Sensores e Peças no layout do HWiNFO** (organização inspirada, ícones e
+  visual próprios, dentro da identidade escura/teal da 0.5.1): a página
+  **Sensores** vira o "Estado dos sensores" — tabela densa em árvore por
+  peça, colunas **Sensor | Atual | Mínimo | Máximo | Média**, valores
+  tabulares alinhados, grupo recolhível no clique, busca/filtro, expandir/
+  recolher tudo e botão **Zerar estatísticas** (relógio). Mín/Máx/Média são
+  da sessão (desde a ativação ou do último zerar, média simples, só na
+  memória — nada gravado), para todos os sensores; valor que vira novo
+  máximo destaca em vermelho, novo mínimo em azul; sensor sem leitura
+  numérica mostra "sem leitura" e "—", nunca número inventado. A estrutura
+  da tabela monta uma vez por conjunto de sensores e o tick de 1 segundo
+  mexe só nas células — expansão, busca e rolagem sobrevivem.
+- **Peças** vira a janela principal estilo HWiNFO: árvore à esquerda
+  (Computador, Processador, Placa-mãe, Memória, Adaptador gráfico, Unidades
+  de disco, Rede — só o que é detectado de verdade; monitor/áudio/bateria
+  sem leitura ficam fora) e painel **Característica | Descrição** à direita
+  com os dados reais já coletados (nome do computador, marca/modelo,
+  sistema operacional, BIOS, CPU, RAM, GPU/VRAM/driver, volumes e
+  temperaturas de disco, interfaces de rede).
 
 ## Novidades da 0.5.1
 

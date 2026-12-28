@@ -1,4 +1,4 @@
-//! Lastro Rust 0.5.1 — Edição Leandro.
+//! Lastro Rust 0.6.0 — Edição Leandro.
 //!
 //! Monitor de hardware para Windows 10/11 x64. Interface e núcleo
 //! em Rust original, inspirado no Lastro de murilaiooo

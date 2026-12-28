@@ -114,9 +114,63 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   tbody tr:hover{background:rgba(45,212,191,.055)}
   tr:last-child td{border-bottom:none}
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-  .arvore-hardware{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;
-    margin:30px 0 4px;padding-bottom:8px;border-bottom:1px solid var(--borda-suave)}
-  .arvore-hardware .nota{margin:0}
+  /* ---------- Sensores estilo HWiNFO (0.6.0) ---------- */
+  .sensores-barra{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:20px 0 12px}
+  .sensores-barra input[type=search]{margin:0;flex:1;min-width:210px}
+  .sensores-barra .conta{color:var(--fraco2);font-size:12.5px;white-space:nowrap}
+  button.icone{display:inline-flex;align-items:center;gap:8px}
+  button.icone svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.9;
+    stroke-linecap:round;stroke-linejoin:round}
+  .tabela-sensores{max-height:calc(100vh - 250px);overflow:auto;border:1px solid var(--borda-suave);
+    border-radius:14px;background:rgba(11,20,35,.94);box-shadow:var(--sombra)}
+  .tabela-sensores table{border:none;border-radius:0;background:transparent}
+  .tabela-sensores thead th{position:sticky;top:0;z-index:3;background:#14243e;
+    box-shadow:0 1px 0 var(--borda)}
+  .tabela-sensores th,.tabela-sensores td{padding:5px 12px;font-size:13px;line-height:1.45}
+  .tabela-sensores td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .tabela-sensores td.atual{font-weight:700;color:#e6fff9}
+  .tabela-sensores td.novo-max{color:#fda4af;background:rgba(251,113,133,.14)}
+  .tabela-sensores td.novo-min{color:#7dd3fc;background:rgba(56,189,248,.13)}
+  .tabela-sensores td.estat{color:var(--fraco)}
+  tr.grupo-hardware td{background:linear-gradient(90deg,rgba(45,212,191,.13),rgba(21,36,60,.45));
+    border-top:1px solid var(--borda);border-bottom:1px solid var(--borda-suave);
+    padding:8px 12px;cursor:pointer;user-select:none}
+  tr.grupo-hardware:hover td{background:linear-gradient(90deg,rgba(45,212,191,.18),rgba(21,36,60,.55))}
+  tr.grupo-hardware .seta{display:inline-block;width:16px;color:var(--teal);
+    transition:transform .15s}
+  tr.grupo-hardware.fechado .seta{transform:rotate(-90deg)}
+  tr.grupo-hardware .nome-hw{font-weight:750;font-size:13.5px;letter-spacing:-.01em}
+  tr.grupo-hardware .tipo-hw{color:var(--fraco2);font-size:11.5px;margin-left:9px}
+  tr.grupo-tipo td{color:var(--fraco2);font-size:11px;font-weight:700;text-transform:uppercase;
+    letter-spacing:.09em;padding:9px 12px 3px;border-bottom:none;background:transparent}
+  tr.linha-sensor td:first-child{padding-left:34px;color:#d7e3f1}
+  .tipo-ponto{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:8px;
+    vertical-align:1px;background:#64748b}
+  /* ---------- Peças estilo HWiNFO (0.6.0) ---------- */
+  .pecas-layout{display:grid;grid-template-columns:290px 1fr;gap:16px;align-items:start}
+  .pecas-arvore{background:rgba(13,24,40,.92);border:1px solid var(--borda-suave);
+    border-radius:14px;padding:10px;box-shadow:var(--sombra)}
+  .pecas-arvore .raiz{display:flex;align-items:center;gap:9px;padding:8px 10px;
+    font-weight:750;font-size:13.5px;overflow-wrap:anywhere}
+  .pecas-arvore .raiz svg,.pecas-arvore button svg{width:17px;height:17px;flex:0 0 17px;
+    stroke:var(--teal);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .pecas-arvore button{display:flex;align-items:center;gap:9px;width:100%;background:none;
+    border:1px solid transparent;color:var(--fraco);text-align:left;padding:8px 10px 8px 34px;
+    border-radius:10px;font-size:13.5px;cursor:pointer;position:relative;
+    transition:background .15s,color .15s}
+  .pecas-arvore button::before{content:"";position:absolute;left:20px;top:-4px;bottom:50%;
+    border-left:1px solid #2b4264}
+  .pecas-arvore button::after{content:"";position:absolute;left:20px;top:50%;width:9px;
+    border-top:1px solid #2b4264}
+  .pecas-arvore button:hover{background:rgba(21,36,60,.75);color:var(--texto)}
+  .pecas-arvore button.ativo{background:linear-gradient(90deg,rgba(45,212,191,.16),rgba(45,212,191,.05));
+    border-color:rgba(45,212,191,.32);color:#99f6e4;font-weight:650}
+  .pecas-detalhe table td:first-child{color:var(--fraco);width:38%;vertical-align:top}
+  .pecas-detalhe table td:last-child{font-weight:600;overflow-wrap:anywhere}
+  .pecas-detalhe tr.secao td{background:linear-gradient(90deg,rgba(45,212,191,.13),rgba(21,36,60,.45));
+    font-weight:750;color:var(--texto)}
+  @media (max-width:980px){.pecas-layout{grid-template-columns:1fr}
+    .tabela-sensores{max-height:none}}
   .nota{color:var(--fraco);font-size:12.5px;line-height:1.65;margin-top:12px;max-width:900px}
   .sem{color:var(--ambar)}
   .duas{display:grid;grid-template-columns:1fr 1fr;gap:16px}
@@ -295,8 +349,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
   <!-- SENSORES -->
   <section class="pagina" id="pg-sensores">
-    <h1>Sensores completos</h1>
-    <p class="descricao">Leitura universal de hardware — funciona em qualquer PC
+    <h1>Estado dos sensores</h1>
+    <p class="descricao">Tabela densa estilo HWiNFO: cada sensor com
+      <b>Atual, Mínimo, Máximo e Média</b> da sessão (desde a ativação ou do
+      último zerar). Leitura universal de hardware — funciona em qualquer PC
       Windows 10/11 de 64 bits, sem código feito para uma placa só: temperatura e
       potência do processador, temperaturas/fans/voltagens da placa-mãe, GPU,
       memória, discos/NVMe e controladores.</p>
@@ -329,7 +385,21 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <p class="nota">Placa sem mapeamento conhecido pode mostrar nome genérico
       (“Temperature #3”) ou faltar algum sensor — isso é limite do hardware/motor,
       não número inventado. Windows ARM fica fora desta versão.</p>
+    <div class="sensores-barra">
+      <input type="search" id="s-busca" placeholder="Filtrar sensor ou peça… (ex.: temperatura, fan, voltagem)">
+      <button class="acao secundario icone" id="s-zerar" title="Zerar Mínimo, Máximo e Média de todos os sensores">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2.5h6"/></svg>
+        Zerar estatísticas</button>
+      <button class="acao secundario" id="s-expandir">Expandir tudo</button>
+      <button class="acao secundario" id="s-recolher">Recolher tudo</button>
+      <span class="conta" id="s-conta"></span>
+    </div>
     <div id="s-arvore"></div>
+    <p class="nota">Valor atual em <span style="color:#fda4af"><b>vermelho</b></span>
+      acabou de virar o novo máximo da sessão; em
+      <span style="color:#7dd3fc"><b>azul</b></span>, o novo mínimo. Clica no nome
+      da peça para recolher/expandir. Sensor sem leitura numérica mostra
+      “sem leitura” e “—” nas estatísticas — nunca número inventado.</p>
   </section>
 
 
@@ -469,11 +539,14 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <section class="pagina" id="pg-pecas">
     <h1>Peças</h1>
     <p class="descricao" id="pecas-sistema">Lendo o registro do Windows (somente leitura)…</p>
-    <div class="grade" id="pecas-grade"></div>
-    <h2>Volumes</h2>
-    <table><thead><tr><th>Volume</th><th>Tipo</th><th>Sistema</th>
-      <th class="num">Livre</th><th class="num">Total</th><th class="num">Usado</th></tr></thead>
-      <tbody id="pecas-volumes"></tbody></table>
+    <div class="pecas-layout">
+      <div class="pecas-arvore" id="pecas-arvore"></div>
+      <div class="pecas-detalhe" id="pecas-detalhe"></div>
+    </div>
+    <p class="nota">Só aparece o que o Windows e os sensores realmente entregam
+      neste PC — monitor, áudio e bateria sem leitura detectada ficam fora da
+      árvore em vez de virar enfeite. Temperatura, fans e voltagens ao vivo
+      estão na página <b>Sensores</b>.</p>
   </section>
 
   <!-- ENERGIA -->
@@ -625,9 +698,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       <li>histórico local de 7 dias com gráficos e exportação CSV;</li>
       <li>energia e custo só da GPU, com preço do kWh configurável;</li>
       <li>alertas de CPU/GPU quente e disco quase cheio na própria janela;</li>
-      <li><b>sensores completos universais</b> (opcional): árvore genérica de
-        sensores de qualquer PC — CPU, placa-mãe, GPU, memória, discos e
-        controladores;</li>
+      <li><b>sensores completos universais</b> (opcional): tabela densa estilo
+        HWiNFO de qualquer PC — CPU, placa-mãe, GPU, memória, discos e
+        controladores, cada sensor com Atual/Mínimo/Máximo/Média da sessão,
+        busca, grupos recolhíveis e botão para zerar as estatísticas;
+        página Peças em árvore + Característica/Descrição;</li>
       <li><b>controle de fans</b> (opcional, página Fans): percentual manual ou
         automático só nos controles que o motor expõe, com piso de 20% (abaixo
         só com marca explícita), failsafe térmico 95/90&nbsp;°C e restauração
@@ -908,13 +983,7 @@ window.__estado = function(e){
     '<td class="num">'+(r.link_bps? num(r.link_bps/1e6,0)+" Mbps":"—")+"</td></tr>").join("")
     : '<tr><td colspan="6">Nenhuma interface ativa encontrada.</td></tr>';
 
-  // peças: volumes ao vivo
-  $("pecas-volumes").innerHTML = L.volumes.map(v=>{
-    const usado=v.total?(v.total-v.livre)/v.total*100:0;
-    return "<tr><td><b>"+esc(v.letra)+"</b> "+esc(v.rotulo)+"</td><td>"+esc(v.tipo)+
-      "</td><td>"+esc(v.sistema_arquivos)+'</td><td class="num">'+bytes(v.livre)+
-      '</td><td class="num">'+bytes(v.total)+'</td><td class="num">'+num(usado,1)+"%</td></tr>";
-  }).join("");
+  renderPecas();
 
   // processos (chegam a cada 2 s)
   if(e.processos_atualizados){
@@ -973,21 +1042,131 @@ window.__estatico = function(s){
   ultimoEstatico=s;
   $("pecas-sistema").textContent = [s.sistema, s.computador].filter(Boolean).join(" · ") ||
       "Sistema sem leitura no registro.";
-  const cartao=(rotulo,valor,detalhe)=>'<div class="cartao"><div class="rotulo">'+rotulo+
-    '</div><div class="valor" style="font-size:19px">'+esc(valor||"sem leitura")+
-    '</div><div class="detalhe">'+esc(detalhe||"")+"</div></div>";
-  const gpu = ultimoEstado ? ultimoEstado.leitura.gpu : null;
-  $("pecas-grade").innerHTML =
-    cartao("Processador", s.cpu_nome,
-      (s.cpu_nucleos? s.cpu_nucleos+" núcleos":"")+
-      (s.cpu_threads? " · "+s.cpu_threads+" threads":"")) +
-    cartao("Memória RAM", s.ram_total?bytes(s.ram_total):null, "total instalada (física)") +
-    cartao("Placa de vídeo", gpu?gpu.nome:null,
-      gpu ? (gpu.motivo || ((gpu.vram_total?bytes(gpu.vram_total)+" de VRAM":"")+
-             (gpu.driver?" · driver "+gpu.driver:""))) : "medindo…") +
-    cartao("Placa-mãe", s.placa_mae, "") +
-    cartao("BIOS", s.bios, "");
+  renderPecas(true);
 };
+
+// ---- peças estilo HWiNFO: árvore à esquerda, Característica|Descrição ----
+// Só entra categoria com dado real detectado; sem leitura, fora da árvore.
+const PECAS_ICONES={
+  computador:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',
+  processador:'<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/>',
+  placa:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h4M7 13h7M16 15h2"/>',
+  memoria:'<rect x="3" y="8" width="18" height="7" rx="1.5"/><path d="M7 15v3M11 15v3M15 15v3M19 15v3M7 8v7M12 8v7M17 8v7"/>',
+  gpu:'<rect x="2.5" y="7" width="19" height="10" rx="2"/><circle cx="8" cy="12" r="2.6"/><path d="M15 10.5h4M15 13.5h4"/>',
+  discos:'<ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/>',
+  rede:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'
+};
+let pecasSelecionada="computador";
+let pecasAssinatura="";
+function pecasCategorias(){
+  const s=ultimoEstatico||{};
+  const L=ultimoEstado?ultimoEstado.leitura:null;
+  const G=L?L.gpu:null;
+  const SEN=ultimoEstado?(ultimoEstado.sensores||{}):{};
+  const cats=[];
+  const linha=(caracteristica,descricao)=>descricao===null||descricao===undefined||descricao===""?null:[caracteristica,String(descricao)];
+  const secao=titulo=>["§",titulo];
+  // Computador
+  cats.push({id:"computador",nome:"Computador",linhas:[
+    secao("Computador atual"),
+    linha("Nome do computador",s.computador),
+    linha("Placa-mãe (marca/modelo)",s.placa_mae),
+    secao("Sistema operacional"),
+    linha("Sistema operacional",s.sistema),
+    linha("BIOS",s.bios),
+  ].filter(Boolean)});
+  if(s.cpu_nome) cats.push({id:"processador",nome:"Processador",linhas:[
+    secao("Processador"),
+    linha("Nome",s.cpu_nome),
+    linha("Núcleos físicos",s.cpu_nucleos),
+    linha("Threads",s.cpu_threads),
+    linha("Uso agora",L&&L.cpu_pct!==null?num(L.cpu_pct,1)+"%":null),
+    linha("Temperatura do pacote",SEN.cpu_temp!==null&&SEN.cpu_temp!==undefined?num(SEN.cpu_temp,0)+" °C (sensores completos)":null),
+    linha("Potência do pacote",SEN.cpu_watts!==null&&SEN.cpu_watts!==undefined?num(SEN.cpu_watts,1)+" W":null),
+    linha("Clock",SEN.cpu_clock_mhz?num(SEN.cpu_clock_mhz,0)+" MHz":null),
+  ].filter(Boolean)});
+  if(s.placa_mae||s.bios) cats.push({id:"placa",nome:"Placa-mãe",linhas:[
+    secao("Placa-mãe"),
+    linha("Marca/modelo",s.placa_mae),
+    linha("BIOS",s.bios),
+    linha("Sensores da placa","temperaturas, fans e voltagens na página Sensores (com os sensores completos ativos)"),
+  ].filter(Boolean)});
+  if(s.ram_total||(L&&L.ram_total)) cats.push({id:"memoria",nome:"Memória",linhas:[
+    secao("Memória física"),
+    linha("Total instalada",bytes(s.ram_total||L.ram_total)),
+    linha("Em uso agora",L&&L.ram_usada?bytes(L.ram_usada)+(L.ram_pct!==null?" ("+num(L.ram_pct,1)+"%)":""):null),
+    linha("Livre agora",L&&L.ram_total&&L.ram_usada!==null?bytes(L.ram_total-L.ram_usada):null),
+  ].filter(Boolean)});
+  if(G&&(G.nome||G.motivo)) cats.push({id:"gpu",nome:"Adaptador gráfico",linhas:[
+    secao("Adaptador gráfico"),
+    linha("Nome",G.nome),
+    linha("Leitura",G.motivo),
+    linha("VRAM total",G.vram_total?bytes(G.vram_total):null),
+    linha("VRAM em uso",G.vram_usada?bytes(G.vram_usada):null),
+    linha("Temperatura",G.temp_c!==null?num(G.temp_c,0)+" °C":null),
+    linha("Uso",G.uso_pct!==null?num(G.uso_pct,0)+"%":null),
+    linha("Potência",G.watts!==null?num(G.watts,1)+" W"+(G.limite_watts?" de "+num(G.limite_watts,0)+" W de limite":""):null),
+    linha("Clock gráfico",G.clock_grafico_mhz?num(G.clock_grafico_mhz,0)+" MHz":null),
+    linha("Clock da memória",G.clock_memoria_mhz?num(G.clock_memoria_mhz,0)+" MHz":null),
+    linha("Fan",G.fan_pct!==null?num(G.fan_pct,0)+"%":null),
+    linha("Driver NVIDIA",G.driver),
+  ].filter(Boolean)});
+  if(L&&L.volumes&&L.volumes.length){
+    const linhas=[secao("Volumes")];
+    for(const v of L.volumes){
+      const usado=v.total?(v.total-v.livre)/v.total*100:0;
+      linhas.push(linha(v.letra+" "+(v.rotulo||""),
+        v.tipo+" · "+v.sistema_arquivos+" · livre "+bytes(v.livre)+" de "+
+        bytes(v.total)+" · usado "+num(usado,1)+"%"));
+    }
+    // Temperaturas de disco dos sensores completos, quando houver.
+    if(SEN.quadro) for(const hw of SEN.quadro.hardware)
+      if(hw.tipo==="Storage") for(const sen of hw.sensores)
+        if(sen.tipo==="Temperature"&&sen.valor!==null)
+          linhas.push(linha("Temperatura — "+hw.nome,num(sen.valor,0)+" °C"));
+    cats.push({id:"discos",nome:"Unidades de disco",linhas:linhas.filter(Boolean)});
+  }
+  if(L&&L.rede&&L.rede.length){
+    const linhas=[secao("Interfaces ativas")];
+    for(const r of L.rede)
+      linhas.push(linha(r.nome,(r.descricao?r.descricao+" · ":"")+
+        "↓ "+taxa(r.down_bps)+" · ↑ "+taxa(r.up_bps)+
+        (r.link_bps?" · link "+num(r.link_bps/1e6,0)+" Mbps":"")+
+        " · sessão ↓ "+bytes(r.sessao_down)+" ↑ "+bytes(r.sessao_up)));
+    cats.push({id:"rede",nome:"Rede",linhas:linhas.filter(Boolean)});
+  }
+  return cats;
+}
+function renderPecas(forcar){
+  if(!$("pg-pecas").classList.contains("ativa")&&!forcar) return;
+  const cats=pecasCategorias();
+  if(!cats.some(c=>c.id===pecasSelecionada)) pecasSelecionada=cats.length?cats[0].id:"computador";
+  const assinatura=cats.map(c=>c.id).join("|")+"#"+pecasSelecionada;
+  const s=ultimoEstatico||{};
+  if(forcar||assinatura!==pecasAssinatura){
+    pecasAssinatura=assinatura;
+    $("pecas-arvore").innerHTML=
+      '<div class="raiz"><svg viewBox="0 0 24 24" aria-hidden="true">'+PECAS_ICONES.computador+"</svg>"+
+      esc(s.computador||"Este computador")+"</div>"+
+      cats.map(c=>'<button data-peca="'+c.id+'" class="'+(c.id===pecasSelecionada?"ativo":"")+
+        '"><svg viewBox="0 0 24 24" aria-hidden="true">'+(PECAS_ICONES[c.id]||PECAS_ICONES.computador)+
+        "</svg>"+esc(c.nome)+"</button>").join("");
+    $("pecas-arvore").querySelectorAll("button[data-peca]").forEach(b=>{
+      b.addEventListener("click",()=>{ pecasSelecionada=b.dataset.peca; renderPecas(true); });
+    });
+  }
+  const cat=cats.find(c=>c.id===pecasSelecionada);
+  if(!cat){ $("pecas-detalhe").innerHTML='<div class="estado-vazio"><b>Sem leitura ainda.</b><br>As peças aparecem aqui conforme o Windows responde.</div>'; return; }
+  // Detalhe reconstrói só com a página aberta (valores ao vivo);
+  // a árvore à esquerda só muda quando o conjunto muda.
+  $("pecas-detalhe").innerHTML=
+    "<table><thead><tr><th>Característica</th><th>Descrição</th></tr></thead><tbody>"+
+    cat.linhas.map(([a,b])=>a==="§"
+      ? '<tr class="secao"><td colspan="2">'+esc(b)+"</td></tr>"
+      : "<tr><td>"+esc(a)+"</td><td>"+esc(b)+"</td></tr>").join("")+
+    "</tbody></table>";
+}
+
 
 window.__instalados = function(lista){
   instalados=lista;
@@ -1094,13 +1273,151 @@ const TIPOS_PT = {Temperature:"Temperaturas",Fan:"Fans",Voltage:"Voltagens",
   Level:"Nível",Data:"Dados",SmallData:"Dados",Throughput:"Vazão",
   Frequency:"Frequência",Flow:"Fluxo",Factor:"Fatores",TimeSpan:"Tempos",
   Energy:"Energia",Noise:"Ruído",Conductivity:"Condutividade",Humidity:"Umidade"};
-function valorSensor(sen){
-  if(sen.valor===null||sen.valor===undefined) return "sem leitura";
-  const casas = (sen.tipo==="Fan"||sen.tipo==="Clock") ? 0 :
-    sen.tipo==="Voltage" ? 3 : 1;
-  return num(sen.valor,casas)+" "+(UNIDADES[sen.tipo]||"");
-}
 let ultimoEstadoSensores="";
+// Tabela densa estilo HWiNFO (0.6.0): estrutura montada uma vez
+// por conjunto de sensores; a atualização de 1 s mexe só nas
+// células de valor. Expansão e busca sobrevivem ao tick.
+let sensoresEstrutura="";       // assinatura do conjunto atual
+let sensoresCelulas=new Map();  // chave -> {atual,min,max,media,linha,grupo,tipoLinha,busca}
+let sensoresGrupos=new Map();   // chave hardware -> {linhaGrupo,linhas:[],tipos:[]}
+let sensoresRecolhidos=new Set();
+const CORES_TIPO={Temperature:"#fb7185",Fan:"#38bdf8",Voltage:"#fbbf24",
+  Power:"#f472b6",Clock:"#a78bfa",Load:"#2dd4bf",Level:"#34d399",
+  Current:"#fbbf24",Data:"#94a3b8",SmallData:"#94a3b8",Throughput:"#38bdf8"};
+function casasSensor(tipo){
+  return (tipo==="Fan"||tipo==="Clock")?0:tipo==="Voltage"?3:1;
+}
+function valorComUnidade(tipo,valor){
+  if(valor===null||valor===undefined) return "—";
+  return num(valor,casasSensor(tipo))+" "+(UNIDADES[tipo]||"");
+}
+function chaveSensor(hw,sen,ocorrencia){
+  return hw.id+"|"+hw.nome+"|"+sen.tipo+"|"+sen.nome+"|"+ocorrencia;
+}
+function montarTabelaSensores(quadro){
+  sensoresCelulas=new Map(); sensoresGrupos=new Map();
+  let html='<div class="tabela-sensores"><table><thead><tr>'+
+    "<th>Sensor</th><th class='num'>Atual</th><th class='num'>Mínimo</th>"+
+    "<th class='num'>Máximo</th><th class='num'>Média</th></tr></thead><tbody>";
+  for(const hw of quadro.hardware){
+    const chaveHw=hw.id+"|"+hw.nome;
+    const recolhido=sensoresRecolhidos.has(chaveHw);
+    html+='<tr class="grupo-hardware'+(recolhido?" fechado":"")+'" data-grupo="'+esc(chaveHw)+'">'+
+      '<td colspan="5"><span class="seta">▾</span><span class="nome-hw">'+esc(hw.nome)+
+      '</span><span class="tipo-hw">'+esc(hw.tipo)+" · "+hw.sensores.length+" sensores</span></td></tr>";
+    const porTipo={};
+    for(const sen of hw.sensores){ (porTipo[sen.tipo]=porTipo[sen.tipo]||[]).push(sen); }
+    for(const tipo of Object.keys(porTipo)){
+      html+='<tr class="grupo-tipo" data-grupo="'+esc(chaveHw)+'"><td colspan="5">'+
+        esc(TIPOS_PT[tipo]||tipo)+"</td></tr>";
+      const ocorrencias={};
+      for(const sen of porTipo[tipo]){
+        const base=sen.tipo+"|"+sen.nome;
+        const ocorrencia=ocorrencias[base]||0; ocorrencias[base]=ocorrencia+1;
+        const chave=chaveSensor(hw,sen,ocorrencia);
+        html+='<tr class="linha-sensor" data-grupo="'+esc(chaveHw)+'" data-chave="'+esc(chave)+'">'+
+          '<td><span class="tipo-ponto" style="background:'+(CORES_TIPO[sen.tipo]||"#64748b")+'"></span>'+
+          esc(sen.nome)+'</td><td class="num atual"></td><td class="num estat"></td>'+
+          '<td class="num estat"></td><td class="num estat"></td></tr>';
+      }
+    }
+  }
+  html+="</tbody></table></div>";
+  $("s-arvore").innerHTML=html;
+  // Referências das células + busca pré-montada por linha.
+  const ocorrenciasGlobais={};
+  for(const hw of quadro.hardware){
+    const chaveHw=hw.id+"|"+hw.nome;
+    const grupo={linhaGrupo:null,linhas:[],tipos:[]};
+    sensoresGrupos.set(chaveHw,grupo);
+    for(const sen of hw.sensores){
+      const base=chaveHw+"|"+sen.tipo+"|"+sen.nome;
+      const ocorrencia=ocorrenciasGlobais[base]||0; ocorrenciasGlobais[base]=ocorrencia+1;
+      const chave=chaveSensor(hw,sen,ocorrencia);
+      sensoresCelulas.set(chave,{busca:(hw.nome+" "+sen.nome+" "+(TIPOS_PT[sen.tipo]||sen.tipo)).toLowerCase()});
+    }
+  }
+  $("s-arvore").querySelectorAll("tr.grupo-hardware").forEach(tr=>{
+    const grupo=sensoresGrupos.get(tr.dataset.grupo);
+    if(grupo) grupo.linhaGrupo=tr;
+    tr.addEventListener("click",()=>{
+      const chave=tr.dataset.grupo;
+      if(sensoresRecolhidos.has(chave)) sensoresRecolhidos.delete(chave);
+      else sensoresRecolhidos.add(chave);
+      aplicarVisibilidadeSensores();
+    });
+  });
+  $("s-arvore").querySelectorAll("tr.grupo-tipo").forEach(tr=>{
+    const grupo=sensoresGrupos.get(tr.dataset.grupo);
+    if(grupo) grupo.tipos.push(tr);
+  });
+  $("s-arvore").querySelectorAll("tr.linha-sensor").forEach(tr=>{
+    const celula=sensoresCelulas.get(tr.dataset.chave);
+    const grupo=sensoresGrupos.get(tr.dataset.grupo);
+    if(celula){
+      celula.linha=tr;
+      celula.atual=tr.children[1]; celula.min=tr.children[2];
+      celula.max=tr.children[3]; celula.media=tr.children[4];
+    }
+    if(grupo) grupo.linhas.push(tr);
+  });
+  aplicarVisibilidadeSensores();
+}
+function aplicarVisibilidadeSensores(){
+  const busca=($("s-busca").value||"").trim().toLowerCase();
+  let visiveis=0,total=0;
+  for(const [chaveHw,grupo] of sensoresGrupos){
+    const recolhido=sensoresRecolhidos.has(chaveHw)&&!busca;
+    if(grupo.linhaGrupo) grupo.linhaGrupo.classList.toggle("fechado",sensoresRecolhidos.has(chaveHw));
+    let algumVisivel=false;
+    for(const tr of grupo.linhas){
+      total++;
+      const celula=sensoresCelulas.get(tr.dataset.chave);
+      const casa=!busca||(celula&&celula.busca.includes(busca));
+      const mostrar=casa&&!recolhido;
+      tr.style.display=mostrar?"":"none";
+      if(mostrar){ visiveis++; algumVisivel=true; }
+    }
+    for(const tr of grupo.tipos) tr.style.display=(!recolhido&&algumVisivel)?"":"none";
+    if(grupo.linhaGrupo) grupo.linhaGrupo.style.display=(!busca||algumVisivel)?"":"none";
+  }
+  $("s-conta").textContent=total?(visiveis===total?total+" sensores":visiveis+" de "+total+" sensores"):"";
+}
+function atualizarTabelaSensores(quadro){
+  const ocorrencias={};
+  for(const hw of quadro.hardware){
+    for(const sen of hw.sensores){
+      const base=hw.id+"|"+hw.nome+"|"+sen.tipo+"|"+sen.nome;
+      const ocorrencia=ocorrencias[base]||0; ocorrencias[base]=ocorrencia+1;
+      const celula=sensoresCelulas.get(chaveSensor(hw,sen,ocorrencia));
+      if(!celula||!celula.atual) continue;
+      celula.atual.textContent=sen.valor===null||sen.valor===undefined
+        ?"sem leitura":valorComUnidade(sen.tipo,sen.valor);
+      celula.atual.className="num atual"+(sen.novo_max?" novo-max":sen.novo_min?" novo-min":"");
+      celula.atual.title=sen.novo_max?"Novo máximo da sessão":sen.novo_min?"Novo mínimo da sessão":"";
+      celula.min.textContent=valorComUnidade(sen.tipo,sen.min);
+      celula.max.textContent=valorComUnidade(sen.tipo,sen.max);
+      celula.media.textContent=valorComUnidade(sen.tipo,sen.media);
+    }
+  }
+}
+function assinaturaQuadro(quadro){
+  return quadro.hardware.map(hw=>hw.id+"|"+hw.nome+"|"+
+    hw.sensores.map(s=>s.tipo+":"+s.nome).join(",")).join(";");
+}
+$("s-busca").addEventListener("input",aplicarVisibilidadeSensores);
+$("s-zerar").addEventListener("click",()=>{
+  enviar({cmd:"zerar-estatisticas-sensores"});
+  window.__aviso({texto:"Estatísticas zeradas — Mínimo, Máximo e Média recomeçam da próxima leitura.",erro:false});
+});
+$("s-expandir").addEventListener("click",()=>{
+  sensoresRecolhidos.clear(); aplicarVisibilidadeSensores();
+});
+$("s-recolher").addEventListener("click",()=>{
+  for(const chave of sensoresGrupos.keys()) sensoresRecolhidos.add(chave);
+  aplicarVisibilidadeSensores();
+});
+
 function renderSensores(SEN){
   const estados={desligado:"desligado","aguardando-uac":"aguardando aprovação no Windows (UAC)",
     "instalando-pawn-io":"instalando o driver PawnIO oficial",ativando:"ativando…",
@@ -1117,31 +1434,25 @@ function renderSensores(SEN){
   $("s-desativar").style.display = SEN.estado==="ativo" ? "" : "none";
   $("s-pawnio-btn").style.display = SEN.pawnio_instalado ? "none" : "";
   $("s-pawnio-btn").disabled = ocupado;
-  // Árvore só redesenha com a página aberta (payload a cada 1 s).
+  // Tabela só atualiza com a página aberta; estrutura monta uma
+  // vez por conjunto de sensores e o tick mexe só nas células.
   if(!$("pg-sensores").classList.contains("ativa")) return;
   if(!SEN.quadro){
     if(ultimoEstadoSensores!=="sem-quadro"){
       ultimoEstadoSensores="sem-quadro";
-      $("s-arvore").innerHTML = '<div class="estado-vazio"><b>Nenhum sensor lido ainda.</b><br>Ative os sensores completos acima para montar a árvore deste PC.</div>';
+      sensoresEstrutura="";
+      $("s-arvore").innerHTML = '<div class="estado-vazio"><b>Nenhum sensor lido ainda.</b><br>Ative os sensores completos acima para montar a tabela deste PC.</div>';
+      $("s-conta").textContent="";
     }
     return;
   }
   ultimoEstadoSensores="com-quadro";
-  $("s-arvore").innerHTML = SEN.quadro.hardware.map(hw=>{
-    const porTipo={};
-    for(const sen of hw.sensores){ (porTipo[sen.tipo]=porTipo[sen.tipo]||[]).push(sen); }
-    const grupos = Object.keys(porTipo).map(tipo=>
-      "<h2>"+esc(TIPOS_PT[tipo]||tipo)+"</h2>"+
-      "<table><thead><tr><th>Sensor</th><th class='num'>Valor</th>"+
-      "<th class='num'>Mín</th><th class='num'>Máx</th></tr></thead><tbody>"+
-      porTipo[tipo].map(sen=>"<tr><td>"+esc(sen.nome)+"</td><td class='num'>"+
-        valorSensor(sen)+"</td><td class='num'>"+
-        (sen.min===null?"—":num(sen.min,1))+"</td><td class='num'>"+
-        (sen.max===null?"—":num(sen.max,1))+"</td></tr>").join("")+
-      "</tbody></table>").join("");
-    return '<div class="arvore-hardware"><h2 style="margin:0">'+esc(hw.nome)+
-      '</h2><span class="nota">'+esc(hw.tipo)+" · "+esc(hw.id)+"</span></div>"+grupos;
-  }).join("");
+  const assinatura=assinaturaQuadro(SEN.quadro);
+  if(assinatura!==sensoresEstrutura){
+    sensoresEstrutura=assinatura;
+    montarTabelaSensores(SEN.quadro);
+  }
+  atualizarTabelaSensores(SEN.quadro);
 }
 $("s-ativar").addEventListener("click", ()=>enviar({cmd:"ativar-sensores"}));
 $("s-desativar").addEventListener("click", ()=>enviar({cmd:"desativar-sensores"}));

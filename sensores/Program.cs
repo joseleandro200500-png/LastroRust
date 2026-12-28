@@ -1,4 +1,4 @@
-// LastroSensores 0.5.1 — componente elevado do Lastro Rust.
+// LastroSensores 0.6.0 — componente elevado do Lastro Rust.
 //
 // Código próprio (Muse, para o Leandro). Dois
 // trabalhos independentes no mesmo processo (um UAC só):
@@ -256,7 +256,7 @@ namespace LastroSensores
 
                     Enviar(
                         "{\"tipo\":\"ola\",\"token\":" + JsonTexto(token) +
-                        ",\"versao\":\"0.5.1\",\"pid\":" +
+                        ",\"versao\":\"0.6.0\",\"pid\":" +
                         Process.GetCurrentProcess().Id + "}");
 
                     // Comandos do app numa thread própria: parar e

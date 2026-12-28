@@ -1,6 +1,6 @@
 [package]
 name = "lastro-rust-instalador"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Instalador do Lastro Rust para Windows (sem admin)"
 license = "Apache-2.0"
