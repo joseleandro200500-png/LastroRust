@@ -1,4 +1,4 @@
-//! Lastro Rust 0.7.0 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.8.0 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
@@ -94,6 +94,47 @@ struct App {
     ultimo_estado: Option<String>,
     ultimo_estatico: Option<String>,
     ultimos_instalados: Option<String>,
+}
+
+/// Liquid Glass de verdade no Windows 11 (0.8.0, mesma técnica da
+/// Muse Calculadora): fundo acrílico do sistema atrás da janela
+/// (desfoque do que está atrás) + barra de título escura + cantos
+/// arredondados. Desligado em Configurações, o backdrop sai e a
+/// página volta ao visual opaco da 0.7.0. Windows antigo que
+/// recusar não quebra nada: a página mantém o vidro desenhado em
+/// CSS sobre o fundo escuro.
+#[cfg(windows)]
+fn aplicar_liquid_glass(janela: &Window, ligado: bool) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let hwnd = janela.hwnd() as windows_sys::Win32::Foundation::HWND;
+    let aplicar = |atributo: u32, valor: i32, nome: &str| {
+        let resultado = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                atributo,
+                &valor as *const i32 as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        core::log(&format!(
+            "liquid glass: {nome} -> {}",
+            if resultado == 0 {
+                "aplicado".to_string()
+            } else {
+                format!("recusado pelo Windows (HRESULT {resultado:#x}), seguindo com o vidro em CSS")
+            }
+        ));
+    };
+    aplicar(20, 1, "barra de título escura"); // DWMWA_USE_IMMERSIVE_DARK_MODE
+    // DWMWA_SYSTEMBACKDROP_TYPE: 3 = DWMSBT_TRANSIENTWINDOW
+    // (acrílico), 1 = DWMSBT_NONE (sem backdrop, visual 0.7.0).
+    aplicar(
+        38,
+        if ligado { 3 } else { 1 },
+        if ligado { "fundo acrílico" } else { "fundo acrílico desligado" },
+    );
+    aplicar(33, 2, "cantos arredondados"); // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
 }
 
 #[cfg(windows)]
@@ -226,18 +267,19 @@ impl App {
                 }
             }
             "salvar-config" => {
-                let (overlay_atual, fans_atual, automatica_atual, tuning_atual) = self
-                    .compartilhado
-                    .lock()
-                    .map(|comp| {
-                        (
-                            comp.config.overlay.clone(),
-                            comp.config.fans.clone(),
-                            comp.config.atualizacao_automatica,
-                            comp.config.tuning.clone(),
-                        )
-                    })
-                    .unwrap_or_default();
+                let (overlay_atual, fans_atual, automatica_atual, tuning_atual, vidro_atual) =
+                    self.compartilhado
+                        .lock()
+                        .map(|comp| {
+                            (
+                                comp.config.overlay.clone(),
+                                comp.config.fans.clone(),
+                                comp.config.atualizacao_automatica,
+                                comp.config.tuning.clone(),
+                                comp.config.vidro_liquid,
+                            )
+                        })
+                        .unwrap_or_default();
                 let nova = core::Config {
                     preco_kwh: pedido["preco_kwh"].as_f64().unwrap_or(f64::NAN),
                     alerta_gpu_c: pedido["alerta_gpu_c"].as_f64().unwrap_or(f64::NAN),
@@ -251,8 +293,13 @@ impl App {
                         .as_bool()
                         .unwrap_or(automatica_atual),
                     tuning: tuning_atual,
+                    vidro_liquid: pedido["vidro_liquid"]
+                        .as_bool()
+                        .unwrap_or(vidro_atual),
                 }
                 .validada();
+                let vidro_mudou = nova.vidro_liquid != vidro_atual;
+                let vidro_novo = nova.vidro_liquid;
                 match nova.salvar_em(&core::caminho_config()) {
                     Ok(()) => {
                         core::log(&format!(
@@ -261,6 +308,11 @@ impl App {
                         ));
                         if let Ok(mut comp) = self.compartilhado.lock() {
                             comp.config = nova;
+                        }
+                        if vidro_mudou {
+                            // Backdrop do DWM troca na hora; o CSS
+                            // acompanha pelo estado (classe no body).
+                            aplicar_liquid_glass(&self.janela, vidro_novo);
                         }
                         self.aviso("Configurações salvas.".into(), false);
                     }
@@ -1363,6 +1415,7 @@ fn executar() {
         core::log(&format!("histórico carregado: {} amostras", historico.len()));
     }
     let historico_kwh = core::integrar_kwh_amostras(&historico);
+    let vidro_liquid = config.vidro_liquid;
     let compartilhado = Arc::new(Mutex::new(Compartilhado {
         config,
         historico,
@@ -1396,12 +1449,17 @@ fn executar() {
             return;
         }
     };
+    aplicar_liquid_glass(&janela, vidro_liquid);
 
     let mut contexto = WebContext::new(Some(perfil_webview));
     let proxy_pagina = proxy.clone();
     let html = ui::HTML.replace("__VERSAO__", core::VERSAO);
     let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
         .with_html(html)
+        // Transparente para o acrílico do DWM aparecer atrás do
+        // vidro da página; com o Liquid Glass desligado, o CSS
+        // pinta o fundo opaco da 0.7.0 por cima.
+        .with_transparent(true)
         .with_bounds(Rect::default())
         .with_ipc_handler(move |requisicao| {
             let _ = proxy_pagina.send_event(Evento::Pagina(requisicao.body().clone()));

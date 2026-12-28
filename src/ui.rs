@@ -270,6 +270,131 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     padding:10px 0;border-bottom:1px solid var(--borda-suave)}
   .tu-perfil:last-child{border-bottom:none}
   .tu-perfil input[type=text]{width:210px}
+  /* ---------- Liquid Glass (0.8.0) ----------
+     Vidro de verdade: acrílico do Windows 11 atrás da janela
+     (DWM, main.rs), superfícies translúcidas com desfoque +
+     saturação, brilho especular na borda superior e auroras
+     teal/azul/violeta flutuando atrás do vidro — mesma técnica
+     da Muse Calculadora. Tudo sob body:not(.sem-vidro): desligar
+     em Configurações devolve o visual opaco da 0.7.0, sem tocar
+     em layout, ids nem comandos. Legibilidade manda: texto e
+     números ficam sobre vidro escuro o bastante, blur só atrás
+     das superfícies, nunca sobre o texto. */
+  body:not(.sem-vidro){
+    background:
+      radial-gradient(980px 540px at 90% -12%,rgba(45,212,191,.20),transparent 62%),
+      radial-gradient(840px 580px at -12% 112%,rgba(139,92,246,.16),transparent 62%),
+      radial-gradient(700px 460px at 45% 55%,rgba(56,189,248,.10),transparent 66%),
+      linear-gradient(165deg,rgba(10,22,38,.80),rgba(6,12,22,.86));
+    position:relative}
+  body:not(.sem-vidro)::before,body:not(.sem-vidro)::after{
+    content:"";position:fixed;border-radius:50%;filter:blur(70px);
+    pointer-events:none;z-index:0}
+  body:not(.sem-vidro)::before{width:520px;height:520px;top:-210px;right:-130px;
+    background:radial-gradient(circle,rgba(45,212,191,.42),transparent 68%);
+    animation:aurora-flutuar 26s ease-in-out infinite alternate}
+  body:not(.sem-vidro)::after{width:560px;height:560px;bottom:-250px;left:-160px;
+    background:radial-gradient(circle,rgba(139,92,246,.36),transparent 68%);
+    animation:aurora-flutuar 32s ease-in-out infinite alternate-reverse}
+  @keyframes aurora-flutuar{
+    from{transform:translate(0,0) scale(1)}
+    to{transform:translate(-46px,54px) scale(1.12)}}
+  body:not(.sem-vidro) nav,body:not(.sem-vidro) main{position:relative;z-index:1}
+  /* superfícies de vidro fosco */
+  body:not(.sem-vidro) nav{
+    background:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.02) 40%,rgba(10,20,36,.34));
+    -webkit-backdrop-filter:blur(22px) saturate(175%);
+    backdrop-filter:blur(22px) saturate(175%);
+    border-right:1px solid rgba(255,255,255,.13);
+    box-shadow:inset -1px 0 0 rgba(255,255,255,.05),18px 0 44px rgba(0,0,0,.22)}
+  body:not(.sem-vidro) .cartao,body:not(.sem-vidro) table,
+  body:not(.sem-vidro) .tabela-sensores,body:not(.sem-vidro) .pecas-arvore,
+  body:not(.sem-vidro) .estado-vazio,body:not(.sem-vidro) .estado-pill{
+    background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,.035) 46%,rgba(12,24,42,.42));
+    -webkit-backdrop-filter:blur(18px) saturate(170%);
+    backdrop-filter:blur(18px) saturate(170%);
+    border:1px solid rgba(255,255,255,.15);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.30),
+      inset 0 -14px 24px rgba(255,255,255,.035),0 16px 38px rgba(0,0,0,.30)}
+  body:not(.sem-vidro) .tabela-sensores table{background:transparent;
+    -webkit-backdrop-filter:none;backdrop-filter:none;border:none;box-shadow:none}
+  /* cabeçalho fixo da tabela densa: vidro mais fechado para o
+     texto rolar por baixo sem perder leitura */
+  body:not(.sem-vidro) .tabela-sensores thead th{background:rgba(15,29,50,.90);
+    -webkit-backdrop-filter:blur(14px) saturate(160%);
+    backdrop-filter:blur(14px) saturate(160%);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.20),0 1px 0 rgba(255,255,255,.12)}
+  body:not(.sem-vidro) th{background:rgba(255,255,255,.05)}
+  body:not(.sem-vidro) tbody tr:nth-child(even){background:rgba(255,255,255,.030)}
+  body:not(.sem-vidro) tbody tr:hover{background:rgba(45,212,191,.09)}
+  body:not(.sem-vidro) tr.grupo-hardware td{
+    background:linear-gradient(90deg,rgba(45,212,191,.20),rgba(255,255,255,.045))}
+  body:not(.sem-vidro) .pecas-detalhe tr.secao td{
+    background:linear-gradient(90deg,rgba(45,212,191,.20),rgba(255,255,255,.045))}
+  /* pílula de vidro teal no item ativo */
+  body:not(.sem-vidro) nav button{border-radius:999px}
+  body:not(.sem-vidro) nav button:hover{background:rgba(255,255,255,.09)}
+  body:not(.sem-vidro) nav button.ativo{
+    background:linear-gradient(160deg,rgba(94,234,212,.34),rgba(45,212,191,.14));
+    -webkit-backdrop-filter:blur(14px) saturate(180%);
+    backdrop-filter:blur(14px) saturate(180%);
+    border-color:rgba(153,246,228,.45);color:#ccfbf1;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.45),
+      inset 0 -8px 14px rgba(4,36,31,.25),0 8px 22px rgba(13,148,136,.35)}
+  body:not(.sem-vidro) .pecas-arvore button.ativo{
+    background:linear-gradient(160deg,rgba(94,234,212,.30),rgba(45,212,191,.12));
+    border-color:rgba(153,246,228,.42);color:#ccfbf1;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.40),0 6px 18px rgba(13,148,136,.30)}
+  body:not(.sem-vidro) .marca-icone{
+    background:linear-gradient(145deg,rgba(94,234,212,.55),rgba(15,118,110,.75));
+    border:1px solid rgba(255,255,255,.35);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 10px 24px rgba(13,148,136,.40)}
+  /* banners e avisos no mesmo material */
+  body:not(.sem-vidro) #banner,body:not(.sem-vidro) #aviso,
+  body:not(.sem-vidro) #banner-atualizacao{
+    -webkit-backdrop-filter:blur(18px) saturate(175%);
+    backdrop-filter:blur(18px) saturate(175%);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.30),0 16px 38px rgba(0,0,0,.30)}
+  body:not(.sem-vidro) #banner-atualizacao{
+    background:linear-gradient(100deg,rgba(45,212,191,.26),rgba(56,189,248,.13));
+    border-color:rgba(153,246,228,.50)}
+  /* controles de vidro */
+  body:not(.sem-vidro) button.acao{
+    background:linear-gradient(165deg,#7ef0da,var(--teal) 58%,#14b8a6);
+    border-color:rgba(255,255,255,.50);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.70),
+      inset 0 -10px 16px rgba(4,36,31,.22),0 10px 26px rgba(20,184,166,.38)}
+  body:not(.sem-vidro) button.secundario{
+    background:linear-gradient(180deg,rgba(255,255,255,.15),rgba(255,255,255,.05));
+    -webkit-backdrop-filter:blur(14px) saturate(170%);
+    backdrop-filter:blur(14px) saturate(170%);
+    border-color:rgba(255,255,255,.22);color:var(--texto);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 8px 20px rgba(0,0,0,.24)}
+  body:not(.sem-vidro) button.secundario:hover:not(:disabled){
+    background:linear-gradient(180deg,rgba(255,255,255,.22),rgba(255,255,255,.08))}
+  body:not(.sem-vidro) button.perigo{
+    -webkit-backdrop-filter:blur(14px) saturate(160%);
+    backdrop-filter:blur(14px) saturate(160%);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
+  body:not(.sem-vidro) input[type=number],body:not(.sem-vidro) input[type=text],
+  body:not(.sem-vidro) input[type=search],body:not(.sem-vidro) select{
+    background:linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.045));
+    -webkit-backdrop-filter:blur(12px) saturate(160%);
+    backdrop-filter:blur(12px) saturate(160%);
+    border-color:rgba(255,255,255,.20);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.22),inset 0 2px 8px rgba(0,0,0,.18)}
+  body:not(.sem-vidro) .barra{background:rgba(4,12,22,.55);
+    box-shadow:inset 0 1px 3px rgba(0,0,0,.45),inset 0 -1px 0 rgba(255,255,255,.10)}
+  body:not(.sem-vidro) input[type=range]{
+    background:linear-gradient(90deg,rgba(13,148,136,.85),rgba(45,212,191,.85));
+    box-shadow:inset 0 1px 3px rgba(0,0,0,.40),inset 0 -1px 0 rgba(255,255,255,.16)}
+  body:not(.sem-vidro) input[type=range]::-webkit-slider-thumb{
+    background:linear-gradient(180deg,#ffffff,#ccfbf1);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 4px 14px rgba(0,0,0,.40)}
+  body:not(.sem-vidro) main::-webkit-scrollbar-thumb,
+  body:not(.sem-vidro) nav::-webkit-scrollbar-thumb{
+    background:rgba(153,246,228,.28);border-color:transparent}
+  body:not(.sem-vidro) h1{text-shadow:0 2px 22px rgba(45,212,191,.22)}
 </style>
 </head>
 <body>
@@ -792,6 +917,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     <div class="linha-botoes"><button class="acao" id="cfg-salvar">Salvar</button></div>
     <label class="interruptor"><input type="checkbox" id="cfg-iniciar">
       Abrir o Lastro Rust junto com o Windows (só para o teu usuário, sem admin)</label>
+    <h2>Aparência</h2>
+    <p class="nota"><b>Liquid Glass</b>: fundo acrílico do Windows 11 atrás da
+      janela, painéis de vidro fosco com brilho na borda e auroras coloridas
+      atrás do vidro. Se pesar na tua tela (TV 4K, PC mais fraco), desliga aqui
+      e volta na hora ao visual opaco anterior — nada de função muda.</p>
+    <label class="interruptor"><input type="checkbox" id="cfg-vidro-liquid">
+      Liquid Glass (vidro acrílico estilo Apple)</label>
     <h2>Atualização</h2>
     <p class="nota">Versão atual <b>__VERSAO__</b>. A verificação consulta as
       releases públicas do GitHub (é a única chamada de rede do programa, sem
@@ -827,6 +959,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       administrador nem driver; os sensores completos pedem, só no clique.</p>
     <h2>O que esta versão faz</h2>
     <ul class="lista">
+      <li><b>Liquid Glass</b> (0.8.0): fundo acrílico do Windows 11 e painéis de
+        vidro fosco com auroras atrás; desligável em Configurações → Aparência,
+        voltando ao visual opaco anterior. Windows sem acrílico mantém o vidro
+        desenhado na página, sem quebrar;</li>
       <li>CPU, RAM, discos, rede e processos ao vivo, só com leitura;</li>
       <li>GPU NVIDIA pela NVML do próprio driver (temperatura, uso, potência, VRAM, clocks, fan);</li>
       <li>histórico local de 7 dias com gráficos e exportação CSV;</li>
@@ -1175,6 +1311,11 @@ window.__estado = function(e){
   $("sobre-aplicar-atualizacao").style.display = pronta ? "" : "none";
   if(document.activeElement!==$("cfg-atualizacao-automatica"))
     $("cfg-atualizacao-automatica").checked = e.config.atualizacao_automatica!==false;
+  // Liquid Glass (0.8.0): classe no body liga/desliga o vidro no
+  // CSS; o backdrop acrílico do DWM acompanha pelo núcleo.
+  document.body.classList.toggle("sem-vidro", e.config.vidro_liquid===false);
+  if(document.activeElement!==$("cfg-vidro-liquid"))
+    $("cfg-vidro-liquid").checked = e.config.vidro_liquid!==false;
   $("nav-atualizacao-estado").textContent=pronta?"versão "+ATU.versao_pronta+" pronta":
     ATU.estado==="verificando"?"verificando…":ATU.ultima_verificacao?"em dia":"—";
   definirPonto("nav-atualizacao-ponto",pronta?"alerta":"");
@@ -1382,7 +1523,8 @@ $("cfg-salvar").addEventListener("click", ()=>{
     alerta_gpu_c:Number($("cfg-gpu").value),
     alerta_cpu_c:Number($("cfg-cpu").value),
     alerta_disco_pct:Number($("cfg-disco").value),
-    atualizacao_automatica:$("cfg-atualizacao-automatica").checked});
+    atualizacao_automatica:$("cfg-atualizacao-automatica").checked,
+    vidro_liquid:$("cfg-vidro-liquid").checked});
 });
 $("cfg-atualizacao-automatica").addEventListener("change", ()=>{
   enviar({cmd:"salvar-config",
@@ -1390,7 +1532,20 @@ $("cfg-atualizacao-automatica").addEventListener("change", ()=>{
     alerta_gpu_c:Number($("cfg-gpu").value),
     alerta_cpu_c:Number($("cfg-cpu").value),
     alerta_disco_pct:Number($("cfg-disco").value),
-    atualizacao_automatica:$("cfg-atualizacao-automatica").checked});
+    atualizacao_automatica:$("cfg-atualizacao-automatica").checked,
+    vidro_liquid:$("cfg-vidro-liquid").checked});
+});
+$("cfg-vidro-liquid").addEventListener("change", ()=>{
+  // Troca o vidro na hora na página; o núcleo troca o backdrop
+  // acrílico do Windows ao salvar.
+  document.body.classList.toggle("sem-vidro", !$("cfg-vidro-liquid").checked);
+  enviar({cmd:"salvar-config",
+    preco_kwh:Number($("cfg-preco").value),
+    alerta_gpu_c:Number($("cfg-gpu").value),
+    alerta_cpu_c:Number($("cfg-cpu").value),
+    alerta_disco_pct:Number($("cfg-disco").value),
+    atualizacao_automatica:$("cfg-atualizacao-automatica").checked,
+    vidro_liquid:$("cfg-vidro-liquid").checked});
 });
 $("btn-atualizar-agora").addEventListener("click", ()=>enviar({cmd:"aplicar-atualizacao"}));
 $("btn-atualizar-depois").addEventListener("click", ()=>enviar({cmd:"adiar-atualizacao"}));

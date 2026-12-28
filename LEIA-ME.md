@@ -1,4 +1,4 @@
-# Lastro Rust 0.7.0 — Edição Leandro
+# Lastro Rust 0.8.0 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,27 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.8.0
+
+- **Liquid Glass estilo Apple** (mesma técnica da Muse Calculadora): fundo
+  **acrílico real do Windows 11** atrás da janela (DWM
+  `DWMSBT_TRANSIENTWINDOW`, desfoque do que está atrás), barra de título
+  escura, cantos arredondados, sidebar/cartões/tabelas/banner/sliders em
+  **vidro fosco** (translúcido + `backdrop-filter` blur/saturação + brilho
+  especular na borda superior + sombra suave), item ativo da sidebar em
+  pílula de vidro teal e **auroras teal/azul/violeta** flutuando devagar
+  atrás do vidro (só transform, `prefers-reduced-motion` respeitado).
+  Legibilidade primeiro: texto e números tabulares sobre vidro escuro,
+  cabeçalho fixo da tabela de sensores em vidro mais fechado, blur nunca
+  sobre o texto; layout denso HWiNFO/Afterburner, comandos e ids intactos,
+  atualização de 1 s continua só nos nós de valor.
+- **Desligável**: Configurações → Aparência → "Liquid Glass" (ligado por
+  padrão, persistido em `dados.json`); desligar remove o backdrop do DWM e
+  o CSS de vidro na hora, voltando ao visual opaco da 0.7.0 — saída se o
+  acrílico custar desempenho na TV 4K ou num PC mais fraco. Windows antigo
+  que recusar o acrílico não quebra: fica o vidro desenhado na página sobre
+  o fundo escuro, e o log registra o que o Windows aceitou/recusou.
 
 ## Novidades da 0.7.0
 

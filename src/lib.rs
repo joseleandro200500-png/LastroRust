@@ -214,9 +214,19 @@ pub struct Config {
     /// aplicado sozinho, restaurar ao fechar).
     #[serde(default)]
     pub tuning: tuning::TuningConfig,
+    /// Liquid Glass (0.8.0): fundo acrílico do Windows 11 +
+    /// superfícies de vidro fosco. Ligado por padrão; desligar em
+    /// Configurações volta ao visual opaco da 0.7.0 (se o acrílico
+    /// custar desempenho na tela dele, é um clique).
+    #[serde(default = "vidro_liquid_padrao")]
+    pub vidro_liquid: bool,
 }
 
 fn atualizacao_automatica_padrao() -> bool {
+    true
+}
+
+fn vidro_liquid_padrao() -> bool {
     true
 }
 
@@ -289,6 +299,7 @@ impl Default for Config {
             fans: FansConfig::default(),
             atualizacao_automatica: atualizacao_automatica_padrao(),
             tuning: tuning::TuningConfig::default(),
+            vidro_liquid: vidro_liquid_padrao(),
         }
     }
 }
@@ -782,6 +793,7 @@ mod testes {
             fans: FansConfig::default(),
             atualizacao_automatica: false,
             tuning: tuning::TuningConfig::default(),
+            vidro_liquid: false,
         };
         config.overlay.canto = "inferior-direito".into();
         config.overlay.opacidade = 0.5;
@@ -808,6 +820,8 @@ mod testes {
         assert!(lida.fans.reaplicar_ao_ativar);
         // Atualização automática desligada por ele persiste.
         assert!(!lida.atualizacao_automatica);
+        // Liquid Glass desligado por ele persiste.
+        assert!(!lida.vidro_liquid);
         // dados.json da 0.2.1 (sem overlay) abre com padrões.
         std::fs::write(&caminho, "{\"preco_kwh\":1.5}").unwrap();
         let antiga = Config::carregar_de(&caminho);
@@ -819,6 +833,8 @@ mod testes {
         assert!(!antiga.fans.permitir_abaixo_do_piso);
         // Sem o campo (dados.json antigo): verificação ligada.
         assert!(antiga.atualizacao_automatica);
+        // Sem o campo vidro_liquid: Liquid Glass ligado (padrão).
+        assert!(antiga.vidro_liquid);
         // Arquivo quebrado -> padrões, sem quebrar.
         std::fs::write(&caminho, "{quebrado").unwrap();
         assert_eq!(Config::carregar_de(&caminho).preco_kwh, preco_padrao());
@@ -842,6 +858,7 @@ mod testes {
             },
             atualizacao_automatica: true,
             tuning: tuning::TuningConfig::default(),
+            vidro_liquid: true,
         }
         .validada();
         assert_eq!(maluca.preco_kwh, 0.0);
