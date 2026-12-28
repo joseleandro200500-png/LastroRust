@@ -1,4 +1,4 @@
-//! Lastro Rust 0.6.0 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.7.0 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
@@ -61,6 +61,7 @@ enum Evento {
     Instalados(String),
     Historico(String),
     Aviso { texto: String, erro: bool },
+    Tuning(String),
     /// Atualização aplicada e versão nova lançada: fechar esta
     /// cópia (a nova espera o PID sair para abrir a janela).
     FecharParaAtualizar,
@@ -79,6 +80,8 @@ struct Compartilhado {
 #[cfg(windows)]
 struct App {
     gerenciador_sensores: Arc<core::sensores::Gerenciador>,
+    tuning: Arc<core::tuning::GerenciadorTuning>,
+    tuning_pagina_ativa: Arc<std::sync::atomic::AtomicBool>,
     overlay_janela: Arc<overlay_janela::OverlayJanela>,
     janela: Window,
     _contexto: WebContext,
@@ -151,6 +154,52 @@ impl App {
         }
     }
 
+    /// Muda a parte de tuning da configuração e salva na hora.
+    fn atualizar_config_tuning(
+        &self,
+        mutacao: impl FnOnce(&mut core::tuning::TuningConfig),
+    ) {
+        let resultado = {
+            let mut comp = match self.compartilhado.lock() {
+                Ok(comp) => comp,
+                Err(envenenado) => envenenado.into_inner(),
+            };
+            mutacao(&mut comp.config.tuning);
+            comp.config = comp.config.clone().validada();
+            comp.config.salvar_em(&core::caminho_config())
+        };
+        if let Err(erro) = resultado {
+            core::log(&format!("salvar configurações de tuning falhou: {erro}"));
+            self.aviso(format!("Não consegui salvar o tuning: {erro}"), true);
+        }
+    }
+
+    fn config_tuning(&self) -> core::tuning::TuningConfig {
+        self.compartilhado
+            .lock()
+            .map(|comp| comp.config.tuning.clone())
+            .unwrap_or_default()
+    }
+
+    /// Manda estado + config do tuning para a página (thread,
+    /// porque NVAPI/NVML podem demorar um pouco).
+    fn enviar_estado_tuning(&self, resultado: Option<core::tuning::ResultadoAplicar>) {
+        let tuning = self.tuning.clone();
+        let config = self.config_tuning();
+        let proxy = self.proxy.clone();
+        lancar_thread("tuning-estado", move || {
+            let estado = tuning.estado();
+            let json = json!({
+                "tipo": "estado",
+                "estado": estado,
+                "config": config,
+                "resultado": resultado,
+            })
+            .to_string();
+            let _ = proxy.send_event(Evento::Tuning(json));
+        });
+    }
+
     fn tratar_pagina(&mut self, mensagem: &str) {
         let pedido: Value = match serde_json::from_str(mensagem) {
             Ok(valor) => valor,
@@ -177,7 +226,7 @@ impl App {
                 }
             }
             "salvar-config" => {
-                let (overlay_atual, fans_atual, automatica_atual) = self
+                let (overlay_atual, fans_atual, automatica_atual, tuning_atual) = self
                     .compartilhado
                     .lock()
                     .map(|comp| {
@@ -185,6 +234,7 @@ impl App {
                             comp.config.overlay.clone(),
                             comp.config.fans.clone(),
                             comp.config.atualizacao_automatica,
+                            comp.config.tuning.clone(),
                         )
                     })
                     .unwrap_or_default();
@@ -200,6 +250,7 @@ impl App {
                     atualizacao_automatica: pedido["atualizacao_automatica"]
                         .as_bool()
                         .unwrap_or(automatica_atual),
+                    tuning: tuning_atual,
                 }
                 .validada();
                 match nova.salvar_em(&core::caminho_config()) {
@@ -621,12 +672,14 @@ impl App {
                 core::log("clique: reiniciar para atualizar");
                 let estado = self.atualizacao.clone();
                 let gerenciador = self.gerenciador_sensores.clone();
+                let tuning = self.tuning.clone();
                 let proxy = self.proxy.clone();
                 lancar_thread("aplicar-atualizacao", move || {
                     // Fans ao automático + componente encerrado
                     // ANTES de trocar o exe (fechamento limpo da
                     // 0.4.0); nunca fechar forçado.
                     gerenciador.encerrar();
+                    tuning.restaurar_ao_fechar();
                     match core::atualizacao::aplicar(&estado) {
                         Ok(mensagem) => {
                             core::log(&format!("atualização: {mensagem}"));
@@ -650,6 +703,146 @@ impl App {
                         }
                     }
                 });
+            }
+            "tuning-estado" => {
+                self.enviar_estado_tuning(None);
+            }
+            "tuning-pagina" => {
+                let ativa = pedido["ativa"].as_bool().unwrap_or(false);
+                self.tuning_pagina_ativa
+                    .store(ativa, std::sync::atomic::Ordering::Relaxed);
+                if ativa {
+                    self.enviar_estado_tuning(None);
+                }
+            }
+            "tuning-aplicar" => {
+                match serde_json::from_value::<core::tuning::PerfilTuning>(
+                    pedido["perfil"].clone(),
+                ) {
+                    Ok(perfil) => {
+                        self.atualizar_config_tuning(|t| t.aviso_aceito = true);
+                        let tuning = self.tuning.clone();
+                        let config = self.config_tuning();
+                        let proxy = self.proxy.clone();
+                        lancar_thread("tuning-aplicar", move || {
+                            let resultado = tuning.aplicar(&perfil);
+                            let json = json!({
+                                "tipo": "estado",
+                                "estado": tuning.estado(),
+                                "config": config,
+                                "resultado": resultado,
+                            })
+                            .to_string();
+                            let _ = proxy.send_event(Evento::Tuning(json));
+                        });
+                    }
+                    Err(erro) => self.aviso(
+                        format!("Perfil de tuning inválido: {erro}"),
+                        true,
+                    ),
+                }
+            }
+            "tuning-reset" => {
+                let tuning = self.tuning.clone();
+                let config = self.config_tuning();
+                let proxy = self.proxy.clone();
+                lancar_thread("tuning-reset", move || {
+                    let resultado = tuning.reset();
+                    let json = json!({
+                        "tipo": "estado",
+                        "estado": tuning.estado(),
+                        "config": config,
+                        "resultado": resultado,
+                    })
+                    .to_string();
+                    let _ = proxy.send_event(Evento::Tuning(json));
+                });
+            }
+            "tuning-perfil" => {
+                let acao = pedido["acao"].as_str().unwrap_or("").to_string();
+                let indice = pedido["indice"].as_u64().unwrap_or(99) as usize;
+                if indice >= 5 {
+                    self.aviso("Perfil de tuning inválido.".into(), true);
+                } else if acao == "salvar" {
+                    match serde_json::from_value::<core::tuning::PerfilTuning>(
+                        pedido["perfil"].clone(),
+                    ) {
+                        Ok(perfil) => {
+                            self.atualizar_config_tuning(|t| {
+                                t.perfis[indice] = Some(perfil.validado());
+                            });
+                            self.aviso(
+                                format!("Perfil {} salvo.", indice + 1),
+                                false,
+                            );
+                            self.enviar_estado_tuning(None);
+                        }
+                        Err(erro) => self.aviso(
+                            format!("Perfil de tuning inválido: {erro}"),
+                            true,
+                        ),
+                    }
+                } else if acao == "excluir" {
+                    self.atualizar_config_tuning(|t| {
+                        t.perfis[indice] = None;
+                        if t.aplicar_ao_abrir == Some(indice) {
+                            t.aplicar_ao_abrir = None;
+                        }
+                    });
+                    self.aviso(format!("Perfil {} excluído.", indice + 1), false);
+                    self.enviar_estado_tuning(None);
+                } else if acao == "aplicar" {
+                    let perfil = self
+                        .config_tuning()
+                        .perfis
+                        .get(indice)
+                        .cloned()
+                        .flatten();
+                    match perfil {
+                        Some(perfil) => {
+                            self.atualizar_config_tuning(|t| {
+                                t.aviso_aceito = true
+                            });
+                            let tuning = self.tuning.clone();
+                            let config = self.config_tuning();
+                            let proxy = self.proxy.clone();
+                            lancar_thread("tuning-aplicar-perfil", move || {
+                                let resultado = tuning.aplicar(&perfil);
+                                let json = json!({
+                                    "tipo": "estado",
+                                    "estado": tuning.estado(),
+                                    "config": config,
+                                    "resultado": resultado,
+                                })
+                                .to_string();
+                                let _ = proxy.send_event(Evento::Tuning(json));
+                            });
+                        }
+                        None => self.aviso(
+                            format!("Perfil {} está vazio.", indice + 1),
+                            true,
+                        ),
+                    }
+                }
+            }
+            "tuning-config" => {
+                let manter = pedido["manter_ao_fechar"].as_bool();
+                let aplicar_ao_abrir = if pedido["aplicar_ao_abrir"].is_null() {
+                    Some(None)
+                } else {
+                    pedido["aplicar_ao_abrir"]
+                        .as_u64()
+                        .map(|i| Some(i as usize))
+                };
+                self.atualizar_config_tuning(|t| {
+                    if let Some(m) = manter {
+                        t.manter_ao_fechar = m;
+                    }
+                    if let Some(a) = aplicar_ao_abrir {
+                        t.aplicar_ao_abrir = a;
+                    }
+                });
+                self.enviar_estado_tuning(None);
             }
             "abrir-credito" => {
                 // Endereços externos só no clique dele.
@@ -687,6 +880,7 @@ impl App {
             }
             Evento::Historico(json) => self.chamar_pagina("__historico", &json),
             Evento::Aviso { texto, erro } => self.aviso(texto, erro),
+            Evento::Tuning(json) => self.chamar_pagina("__tuning", &json),
             Evento::FecharParaAtualizar => {
                 core::log("fechando para a versão nova abrir");
             }
@@ -1249,8 +1443,13 @@ fn executar() {
     let atualizacao = core::atualizacao::novo_estado();
     let verificar_agora = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let recado_atualizacao = core::atualizacao::limpar_e_ler_resultado();
+    let tuning = Arc::new(core::tuning::GerenciadorTuning::novo());
+    let tuning_pagina_ativa =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut app = App {
         gerenciador_sensores: gerenciador_sensores.clone(),
+        tuning: tuning.clone(),
+        tuning_pagina_ativa: tuning_pagina_ativa.clone(),
         overlay_janela: overlay_janela.clone(),
         janela,
         _contexto: contexto,
@@ -1268,6 +1467,8 @@ fn executar() {
     let estado_sensores = gerenciador_sensores.estado.clone();
     let gerenciador_coleta = gerenciador_sensores.clone();
     let compartilhado_atualizacao = compartilhado.clone();
+    let compartilhado_tuning = compartilhado.clone();
+    let proxy_tuning = proxy.clone();
     let atualizacao_coleta = atualizacao.clone();
     lancar_thread("coleta", move || {
         thread_coleta(
@@ -1282,6 +1483,49 @@ fn executar() {
     lancar_thread("atualizacao", move || {
         thread_atualizacao(atualizacao, compartilhado_atualizacao, verificar_agora)
     });
+    // Tuning GPU (0.7.0): tick de 1 s enforça a curva de fan
+    // (failsafe 95 °C) e, com a página aberta, manda tensão/fans
+    // ao vivo. Perfil "aplicar ao abrir" só se ele ligou a opção.
+    {
+        let tuning_tick = tuning.clone();
+        let pagina_ativa = tuning_pagina_ativa.clone();
+        let proxy_tick = proxy_tuning;
+        let perfil_abrir = compartilhado_tuning
+            .lock()
+            .ok()
+            .and_then(|comp| {
+                comp.config
+                    .tuning
+                    .aplicar_ao_abrir
+                    .and_then(|i| comp.config.tuning.perfis.get(i).cloned().flatten())
+            });
+        lancar_thread("tuning", move || {
+            if let Some(perfil) = perfil_abrir {
+                core::log("tuning: aplicando perfil ao abrir (opção dele)");
+                let resultado = tuning_tick.aplicar(&perfil);
+                for linha in &resultado.linhas {
+                    core::log(&format!(
+                        "tuning ao abrir {}: aceito={:?} erro={:?}",
+                        linha.funcao, linha.aceito, linha.erro
+                    ));
+                }
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                tuning_tick.tick_fan();
+                if pagina_ativa.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (tensao_mv, fans) = tuning_tick.ao_vivo();
+                    let json = json!({
+                        "tipo": "vivo",
+                        "tensao_mv": tensao_mv,
+                        "fans": fans,
+                    })
+                    .to_string();
+                    let _ = proxy_tick.send_event(Evento::Tuning(json));
+                }
+            }
+        });
+    }
 
     event_loop.run(move |evento, _alvo, fluxo| {
         *fluxo = ControlFlow::Wait;
@@ -1301,6 +1545,14 @@ fn executar() {
                 WindowEvent::CloseRequested => {
                     core::log("janela fechada por ele; encerrando");
                     app.gerenciador_sensores.encerrar();
+                    let manter = app
+                        .compartilhado
+                        .lock()
+                        .map(|comp| comp.config.tuning.manter_ao_fechar)
+                        .unwrap_or(false);
+                    if !manter {
+                        app.tuning.restaurar_ao_fechar();
+                    }
                     *fluxo = ControlFlow::Exit;
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {

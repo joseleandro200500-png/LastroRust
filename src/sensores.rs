@@ -1,4 +1,4 @@
-//! Componente elevado opcional (0.6.0): sensores completos +
+//! Componente elevado opcional (0.7.0): sensores completos +
 //! overlay tipo RivaTuner, um UAC só para os dois.
 //!
 //! A interface e o núcleo do Lastro Rust são Rust original. Para ler

@@ -85,3 +85,21 @@ incluído no zip de código-fonte), .NET Framework 4.7.2, somente
 leitura: nenhum sensor de controle (fan) é escrito ou exibido.
 SHA-256 desta build: ver `src/sensores_hashes.rs` (conferido na
 extração, arquivo a arquivo).
+
+## Layouts NVAPI da curva VF e dos fans da GPU — LACT (MIT) e LibreHardwareMonitor (MPL-2.0)
+
+A página Tuning GPU fala com o driver oficial NVIDIA pela NVAPI
+(`nvapi64.dll`) e pela NVML. As funções da curva de
+tensão×frequência (`ClkVfPointsGetInfo/GetStatus/GetControl/SetControl`)
+e dos fans da GPU (`ClientFanCoolersGetStatus/GetControl/SetControl`)
+não são documentadas pela NVIDIA. Os IDs de função e os layouts de
+estrutura usados são fatos publicados pela comunidade open source:
+LACT (<https://github.com/ilya-zlobintsev/LACT>, licença MIT, issue
+#936 e código do daemon) e LibreHardwareMonitor
+(<https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>,
+MPL-2.0, `NvApi.cs`). Nenhum código desses projetos foi copiado; a
+implementação em `src/tuning.rs` é original, escrita a partir dos
+IDs/layouts publicados, com crédito aqui e no LEIA-ME. Nenhum binário
+deles é distribuído. MSI Afterburner é marca da MSI; nenhuma
+interface, asset ou marca dele foi copiada — só as funções foram
+recriadas.

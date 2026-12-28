@@ -1,4 +1,4 @@
-//! Lastro Rust 0.6.0 — Edição Leandro.
+//! Lastro Rust 0.7.0 — Edição Leandro.
 //!
 //! Monitor de hardware para Windows 10/11 x64. Interface e núcleo
 //! em Rust original, inspirado no Lastro de murilaiooo
@@ -26,6 +26,7 @@ pub mod atualizacao;
 pub mod coleta;
 pub mod overlay;
 pub mod sensores;
+pub mod tuning;
 #[allow(dead_code)]
 pub mod sensores_hashes;
 
@@ -208,6 +209,11 @@ pub struct Config {
     /// mesmo com a verificação ligada.
     #[serde(default = "atualizacao_automatica_padrao")]
     pub atualizacao_automatica: bool,
+    /// Tuning da GPU NVIDIA (0.7.0); dados.json antigo sem o
+    /// campo cai nos padrões seguros (nenhum perfil, nada
+    /// aplicado sozinho, restaurar ao fechar).
+    #[serde(default)]
+    pub tuning: tuning::TuningConfig,
 }
 
 fn atualizacao_automatica_padrao() -> bool {
@@ -282,6 +288,7 @@ impl Default for Config {
             overlay: overlay::ConfigOverlay::default(),
             fans: FansConfig::default(),
             atualizacao_automatica: atualizacao_automatica_padrao(),
+            tuning: tuning::TuningConfig::default(),
         }
     }
 }
@@ -308,6 +315,7 @@ impl Config {
         self.alerta_disco_pct = self.alerta_disco_pct.clamp(50.0, 99.0);
         self.overlay = self.overlay.clone().validada();
         self.fans = self.fans.clone().validada();
+        self.tuning = self.tuning.clone().validada();
         self
     }
 
@@ -773,6 +781,7 @@ mod testes {
             overlay: overlay::ConfigOverlay::default(),
             fans: FansConfig::default(),
             atualizacao_automatica: false,
+            tuning: tuning::TuningConfig::default(),
         };
         config.overlay.canto = "inferior-direito".into();
         config.overlay.opacidade = 0.5;
@@ -832,6 +841,7 @@ mod testes {
                 permitir_abaixo_do_piso: false,
             },
             atualizacao_automatica: true,
+            tuning: tuning::TuningConfig::default(),
         }
         .validada();
         assert_eq!(maluca.preco_kwh, 0.0);

@@ -1,6 +1,6 @@
 [package]
 name = "lastro-rust"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Lastro Rust - monitor de hardware universal para Windows 10/11 x64 (nucleo Rust original; sensores completos opcionais via LibreHardwareMonitorLib MPL-2.0 + PawnIO)"
 license = "Apache-2.0"

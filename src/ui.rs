@@ -250,6 +250,26 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   @media (prefers-reduced-motion:reduce){
     *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
   }
+
+  .tu-editor{width:100%;height:320px;display:block;touch-action:none;cursor:crosshair}
+  .tu-editor:focus{outline:2px solid rgba(45,212,191,.6);outline-offset:2px}
+  .tu-slider{padding:12px 0;border-bottom:1px solid var(--borda-suave)}
+  .tu-slider:last-child{border-bottom:none}
+  .tu-slider-cab{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;
+    font-weight:650;font-size:14px}
+  .tu-slider-faixa{color:var(--fraco2);font-size:12px;font-weight:550;
+    font-variant-numeric:tabular-nums}
+  .tu-slider-linha{display:flex;align-items:center;gap:12px;margin-top:8px}
+  .tu-slider-linha input[type=range]{flex:1;min-width:160px;width:auto}
+  .tu-slider-linha input[type=number]{width:96px;text-align:right;
+    font-variant-numeric:tabular-nums}
+  .tu-unidade{color:var(--fraco);font-size:12.5px;min-width:34px}
+  .tu-fan-auto{display:flex;align-items:center;gap:7px;color:var(--fraco);
+    font-size:13px;cursor:pointer}
+  .tu-perfil{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    padding:10px 0;border-bottom:1px solid var(--borda-suave)}
+  .tu-perfil:last-child{border-bottom:none}
+  .tu-perfil input[type=text]{width:210px}
 </style>
 </head>
 <body>
@@ -263,6 +283,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <button data-pagina="temperaturas" title="Temperaturas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a2 2 0 0 1 4 0v9.3a4.5 4.5 0 1 1-4 0Z"/><path d="M12 9v7"/></svg><span>Temperaturas</span></button>
   <button data-pagina="sensores" title="Sensores"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4"/></svg><span>Sensores</span></button>
   <button data-pagina="fans" title="Fans"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M12 10c-1-3 .5-6 3.5-6C17 7 15 10 12 10ZM14 12c3-1 6 .5 6 3.5C17 17 14 15 14 12ZM12 14c1 3-.5 6-3.5 6C7 17 9 14 12 14ZM10 12c-3 1-6-.5-6-3.5C7 7 10 9 10 12Z"/></svg><span>Fans</span></button>
+  <button data-pagina="tuning" title="Tuning GPU"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c4-9 8-11 16-11"/><path d="M4 21h16"/><circle cx="9" cy="13.5" r="1.6"/><circle cx="15" cy="8.5" r="1.6"/></svg><span>Tuning GPU</span></button>
   <button data-pagina="overlay" title="Overlay"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M7 15l3-4 2.5 2.5L15 10l2 3"/></svg><span>Overlay</span></button>
   <button data-pagina="pecas" title="Peças"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/></svg><span>Peças</span></button>
   <button data-pagina="energia" title="Energia"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5Z"/></svg><span>Energia</span></button>
@@ -447,6 +468,119 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       o último percentual pode ficar até reiniciar ou reabrir o programa e
       clicar em Automático. Curva por temperatura fica fora desta versão:
       manual + automático + failsafe.</p>
+  </section>
+
+  <!-- TUNING GPU -->
+  <section class="pagina" id="pg-tuning">
+    <h1>Tuning GPU</h1>
+    <p class="descricao">Funções estilo MSI Afterburner, recriadas do nosso jeito:
+      curva de tensão×frequência, offsets, power/temp limit, fan da GPU e perfis —
+      só pelas APIs do driver oficial NVIDIA, sem BIOS e sem driver modificado.</p>
+    <div class="cartao">
+      <div class="rotulo">Placa</div>
+      <div class="valor" style="font-size:20px" id="tu-gpu">lendo…</div>
+      <div class="detalhe" id="tu-estado" style="font-size:13.5px;white-space:pre-line">…</div>
+      <div class="linha-botoes">
+        <button class="acao" id="tu-aplicar">Aplicar</button>
+        <button class="acao secundario" id="tu-reset">Reset — padrão da placa</button>
+        <button class="acao secundario" id="tu-reler">Reler da placa</button>
+      </div>
+      <div id="tu-resultado" class="detalhe" style="font-size:13.5px;white-space:pre-line"></div>
+    </div>
+
+    <h2>Monitoramento</h2>
+    <div class="grade">
+      <div class="cartao"><div class="rotulo">Clock núcleo</div>
+        <div class="valor" id="tu-m-clock">—</div><div class="detalhe" id="tu-m-clock-d"></div>
+        <canvas id="tu-g-clock"></canvas></div>
+      <div class="cartao"><div class="rotulo">Tensão</div>
+        <div class="valor" id="tu-m-tensao">—</div><div class="detalhe">ponto de operação ao vivo</div>
+        <canvas id="tu-g-tensao"></canvas></div>
+      <div class="cartao"><div class="rotulo">Temperatura</div>
+        <div class="valor" id="tu-m-temp">—</div><div class="detalhe" id="tu-m-temp-d"></div>
+        <canvas id="tu-g-temp"></canvas></div>
+      <div class="cartao"><div class="rotulo">Uso / potência</div>
+        <div class="valor" id="tu-m-uso">—</div><div class="detalhe" id="tu-m-uso-d"></div>
+        <canvas id="tu-g-watts"></canvas></div>
+      <div class="cartao"><div class="rotulo">Fan GPU</div>
+        <div class="valor" id="tu-m-fan">—</div><div class="detalhe" id="tu-m-fan-d"></div>
+        <canvas id="tu-g-fan"></canvas></div>
+      <div class="cartao"><div class="rotulo">VRAM</div>
+        <div class="valor" id="tu-m-vram">—</div><div class="detalhe" id="tu-m-vram-d"></div>
+        <canvas id="tu-g-vram"></canvas></div>
+    </div>
+
+    <h2>Sliders</h2>
+    <div class="cartao" id="tu-sliders"></div>
+    <p class="nota">Cada slider só habilita se o driver expuser leitura <b>e</b> escrita
+      na tua placa, e a faixa vem da própria placa — nada inventado. O offset do
+      núcleo é um deslocamento uniforme sobre a curva VF (o mesmo efeito do
+      “core clock” do Afterburner), somado aos pontos editados ao aplicar.
+      Memória, power limit e temp limit vão pela NVML oficial: a NVIDIA pede
+      administrador para escrita NVML, então sem elevação o driver pode recusar —
+      se recusar, o erro aparece aqui com o código, sem fingir sucesso.
+      <b>Voltage offset</b> fica fora: a API não expõe um offset de tensão de
+      verdade nesta geração — undervolt é pela curva VF abaixo.</p>
+
+    <h2>Curva de tensão × frequência</h2>
+    <div class="cartao">
+      <canvas id="tu-curva" class="tu-editor" tabindex="0"
+        aria-label="Editor da curva tensão frequência. Arraste os pontos ou use as setas do teclado."></canvas>
+      <div class="detalhe" id="tu-curva-info" style="font-size:13.5px">Lendo a curva da placa…</div>
+      <div class="linha-botoes">
+        <button class="acao secundario" id="tu-curva-travar">Travar ponto selecionado (lock)</button>
+        <button class="acao secundario" id="tu-curva-desfazer">Desfazer edição</button>
+        <button class="acao secundario" id="tu-curva-limpar">Limpar edição</button>
+      </div>
+      <p class="nota">Arraste um ponto para cima/baixo (ou selecione e use ↑/↓,
+        passo de 15 MHz; ←/→ troca de ponto). A linha fantasma é a curva como
+        está na placa agora; o ponto pulsante é onde a GPU está operando ao vivo.
+        <b>Travar</b> achata a curva a partir do ponto: os de tensão maior ficam
+        na mesma frequência, então a placa não sobe de tensão atrás de clock —
+        é o undervolt clássico (ex.: 2700 MHz travado em 900 mV). A curva é
+        monotônica: ponto de tensão maior nunca fica abaixo do anterior.
+        Aplicar escreve os offsets e <b>lê de volta</b> o que o driver aceitou.</p>
+    </div>
+
+    <h2>Curva de fan da GPU</h2>
+    <div class="cartao">
+      <canvas id="tu-fancurva" class="tu-editor" tabindex="0"
+        aria-label="Editor da curva de fan por temperatura. Arraste os pontos."></canvas>
+      <div class="detalhe" id="tu-fancurva-info" style="font-size:13.5px"></div>
+      <label class="interruptor"><input type="checkbox" id="tu-fancurva-ativa">
+        Usar curva de fan (desligado: vale o slider Fan GPU / automático)</label>
+      <p class="nota">Arraste os pontos temperatura × %. Com a curva ativa, o
+        programa ajusta o fan a cada segundo pela temperatura da GPU, com
+        <b>failsafe: 95 °C ou mais → 100%</b>, e devolve ao automático ao fechar
+        (salvo a opção “manter ao fechar” abaixo). Se o driver não expuser
+        escrita de fan nesta placa, a página mostra RPM/% lidos e declara o limite.</p>
+    </div>
+
+    <h2>Perfis</h2>
+    <div class="cartao">
+      <div id="tu-perfis"></div>
+      <label class="campo" for="tu-aplicar-abrir">Aplicar ao abrir o programa</label>
+      <select id="tu-aplicar-abrir">
+        <option value="">Nenhum (padrão — tuning só no clique)</option>
+        <option value="0">Perfil 1</option><option value="1">Perfil 2</option>
+        <option value="2">Perfil 3</option><option value="3">Perfil 4</option>
+        <option value="4">Perfil 5</option>
+      </select>
+      <label class="interruptor"><input type="checkbox" id="tu-manter-fechar">
+        Manter o tuning ao fechar o programa (padrão: desligado — fechar
+        restaura o padrão da placa)</label>
+    </div>
+
+    <p class="nota"><b>Proteções, sem letra miúda:</b> antes do primeiro Aplicar
+      aparece um aviso de risco; faixa sempre da placa; leitura de volta de cada
+      valor (pedido × aceito); erro do driver visível; fechar restaura o padrão
+      por padrão; perfil nunca aplicado sozinho sem a opção acima. Curva agressiva
+      pode travar o driver/jogo — teste em jogo e, se cair, <b>Reset</b> volta ao
+      padrão. As funções da curva/fan da NVAPI não são documentadas pela NVIDIA
+      (IDs/layouts publicados pela comunidade open source — LACT e
+      LibreHardwareMonitor — e verificados por eles em Blackwell); um driver
+      futuro pode mudar isso, e aí a página mostra a recusa em vez de fingir.
+      Notebook sem GPU NVIDIA mostra esta página honesta, sem controle inventado.</p>
   </section>
 
   <!-- OVERLAY -->
@@ -711,6 +845,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         abrir e a cada 6 horas (desligável em Configurações), baixa em segundo
         plano com SHA-256 conferido e só aplica no teu clique, com backup da
         versão anterior;</li>
+      <li><b>tuning da GPU estilo Afterburner</b> (página Tuning GPU): curva de
+        tensão×frequência arrastável com lock, offsets de núcleo/memória,
+        power/temp limit, fan manual e curva de fan da GPU, perfis 1–5 e
+        monitoramento — só APIs do driver oficial, faixa da placa, leitura de
+        volta e restauração ao fechar por padrão;</li>
       <li><b>overlay tipo RivaTuner</b> (opcional): FPS, frametime com gráfico,
         1%/0,1% low, CPU/GPU/RAM/VRAM/clocks, atalhos globais e captura de
         sessão com CSV — sem injeção no jogo e sem limitador de FPS.</li>
@@ -734,8 +873,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     </ul>
     <h2>O que a __VERSAO__ NÃO faz</h2>
     <ul class="lista">
-      <li><b>Controlar luzes</b> e <b>curva de fan por temperatura</b> — fora
-        desta versão (fans: manual + automático + failsafe);</li>
+      <li><b>Controlar luzes</b> — fora desta versão. Curva de fan por
+        temperatura existe para a <b>GPU</b> (página Tuning GPU); fans da
+        placa-mãe continuam manual + automático + failsafe;</li>
+      <li><b>Voltage offset</b> — a API não expõe offset de tensão de verdade
+        nesta geração; undervolt é pela curva VF. Memória/power/temp limit vão
+        pela NVML oficial, que a NVIDIA condiciona a administrador: sem
+        elevação o driver pode recusar e a página mostra o erro;</li>
       <li><b>Sensores de fonte (PSU) e bateria</b> — desligados para os sensores
         completos abrirem mais rápido em qualquer PC; CPU, placa-mãe, GPU,
         memória, discos e controladores continuam;</li>
@@ -784,6 +928,8 @@ document.querySelectorAll("nav button[data-pagina]").forEach(botao=>{
     document.querySelectorAll(".pagina").forEach(p=>p.classList.remove("ativa"));
     $("pg-"+botao.dataset.pagina).classList.add("ativa");
     if(botao.dataset.pagina==="historico") pedirHistorico();
+    enviar({cmd:"tuning-pagina",ativa:botao.dataset.pagina==="tuning"});
+    if(botao.dataset.pagina==="tuning"){ tuDesenharCurva(); tuDesenharFan(); tuMonitoramento(); }
     desenharTudo();
   });
 });
@@ -1707,7 +1853,451 @@ function renderOverlay(OV, CFG){
 }
 $("sobre-presentmon").addEventListener("click", e=>{ e.preventDefault(); enviar({cmd:"abrir-credito-presentmon"}); });
 
-window.addEventListener("resize", desenharTudo);
+// ---------- Tuning GPU (0.7.0) ----------
+let tuEstado=null, tuConfig=null, tuVivo={tensao_mv:null,fans:[]};
+let tuEditados={}; // indice -> alvo_mhz
+let tuSelecionado=null, tuArrastando=null;
+let tuFanPontos=[{temp_c:30,pct:30},{temp_c:50,pct:40},{temp_c:65,pct:55},
+  {temp_c:75,pct:70},{temp_c:85,pct:90},{temp_c:95,pct:100}];
+let tuFanSelecionado=0, tuFanArrastando=null;
+const tuSeries={clock:[],tensao:[],temp:[],watts:[],fan:[],vram:[]};
+function tuEmpurrar(nome,valor){ tuSeries[nome].push(valor===undefined?null:valor);
+  if(tuSeries[nome].length>90) tuSeries[nome].shift(); }
+
+const tuSliders=[
+  {id:"core",rotulo:"Core Clock offset",unidade:"MHz",min:-300,max:300,passo:5,
+   valor:()=>0, nota:"deslocamento uniforme sobre a curva VF"},
+  {id:"mem",rotulo:"Memory Clock offset",unidade:"MHz",passo:5,
+   faixa:()=>tuEstado&&tuEstado.mem_offset_faixa, valor:()=>tuEstado&&tuEstado.mem_offset_mhz},
+  {id:"power",rotulo:"Power Limit",unidade:"%",passo:1,
+   faixa:()=>tuEstado&&tuEstado.power_limit_faixa_pct, valor:()=>tuEstado&&tuEstado.power_limit_pct},
+  {id:"temp",rotulo:"Temp Limit",unidade:"°C",passo:1,
+   faixa:()=>tuEstado&&tuEstado.temp_limit_faixa, valor:()=>tuEstado&&tuEstado.temp_limit_c},
+  {id:"fan",rotulo:"Fan Speed GPU (manual)",unidade:"%",passo:1,min:0,max:100,
+   valor:()=>{ const f=tuEstado&&tuEstado.fans&&tuEstado.fans[0];
+     return f&&f.manual?f.nivel_pct:null; },
+   nota:"automático quando desmarcado"},
+];
+function tuMontarSliders(){
+  const caixa=$("tu-sliders"); caixa.innerHTML="";
+  for(const s of tuSliders){
+    const faixa=s.faixa?s.faixa():(s.min!==undefined?[s.min,s.max]:null);
+    const atual=s.valor?s.valor():null;
+    const habilitado=!!(tuEstado&&tuEstado.disponivel&&faixa);
+    const linha=document.createElement("div"); linha.className="tu-slider";
+    const valorInicial=atual!==null&&atual!==undefined?atual:
+      (s.id==="power"?100:s.id==="fan"?50:0);
+    linha.innerHTML=
+      '<div class="tu-slider-cab"><span>'+esc(s.rotulo)+'</span>'+
+      '<span class="tu-slider-faixa">'+(faixa?faixa[0]+" … "+faixa[1]+" "+s.unidade:"sem leitura/escrita no driver")+'</span></div>'+
+      '<div class="tu-slider-linha">'+
+      (s.id==="fan"?'<label class="tu-fan-auto"><input type="checkbox" id="tu-fan-manual" '+(atual!==null&&atual!==undefined?"checked":"")+'> manual</label>':"")+
+      '<input type="range" id="tu-sl-'+s.id+'" min="'+(faixa?faixa[0]:0)+'" max="'+(faixa?faixa[1]:100)+
+        '" step="'+s.passo+'" value="'+valorInicial+'" '+(habilitado?"":"disabled")+'>'+
+      '<input type="number" id="tu-num-'+s.id+'" step="'+s.passo+'" value="'+valorInicial+'" '+(habilitado?"":"disabled")+'>'+
+      '<span class="tu-unidade">'+s.unidade+'</span></div>'+
+      (s.nota?'<div class="detalhe">'+esc(s.nota)+'</div>':"");
+    caixa.appendChild(linha);
+    const range=linha.querySelector("#tu-sl-"+s.id), numero=linha.querySelector("#tu-num-"+s.id);
+    range.addEventListener("input",()=>{ numero.value=range.value; });
+    numero.addEventListener("change",()=>{
+      let v=parseInt(numero.value,10); if(!isFinite(v)) v=parseInt(range.value,10);
+      v=Math.max(parseInt(range.min,10),Math.min(parseInt(range.max,10),v));
+      numero.value=v; range.value=v;
+    });
+  }
+}
+function tuValorSlider(id){
+  const el=$("tu-num-"+id); if(!el||el.disabled) return null;
+  const v=parseInt(el.value,10); return isFinite(v)?v:null;
+}
+function tuPerfilAtual(nome){
+  const fanManual=$("tu-fan-manual")&&$("tu-fan-manual").checked;
+  return {
+    nome:nome||"",
+    core_offset_mhz:tuValorSlider("core")||0,
+    mem_offset_mhz:tuValorSlider("mem"),
+    power_limit_pct:tuValorSlider("power"),
+    temp_limit_c:tuValorSlider("temp"),
+    fan_manual_pct:fanManual?tuValorSlider("fan"):null,
+    curva_fan:$("tu-fancurva-ativa").checked?tuFanPontos.map(p=>({temp_c:p.temp_c,pct:p.pct})):[],
+    curva_vf:Object.keys(tuEditados).map(i=>({indice:parseInt(i,10),alvo_mhz:tuEditados[i]})),
+  };
+}
+function tuAplicarComAviso(perfil, acao){
+  if(tuConfig&&tuConfig.aviso_aceito){ acao(perfil); return; }
+  const ok=confirm("Tuning de GPU mexe nos clocks da placa.\n\n"+
+    "Curva/offset agressivo pode travar o driver ou o jogo (tela preta, "+
+    "reinício do driver). Não danifica a placa dentro das faixas que ela "+
+    "expõe, mas teste em jogo e use Reset para voltar ao padrão.\n\n"+
+    "Fechar o programa restaura o padrão por padrão.\n\nContinuar?");
+  if(ok) acao(perfil);
+}
+$("tu-aplicar").addEventListener("click",()=>{
+  tuAplicarComAviso(tuPerfilAtual(""), p=>enviar({cmd:"tuning-aplicar",perfil:p}));
+});
+$("tu-reset").addEventListener("click",()=>{ enviar({cmd:"tuning-reset"}); });
+$("tu-reler").addEventListener("click",()=>{ enviar({cmd:"tuning-estado"}); });
+$("tu-curva-limpar").addEventListener("click",()=>{ tuEditados={}; tuDesenharCurva(); tuInfoCurva(); });
+$("tu-curva-desfazer").addEventListener("click",()=>{
+  const chaves=Object.keys(tuEditados);
+  if(chaves.length) delete tuEditados[chaves[chaves.length-1]];
+  tuDesenharCurva(); tuInfoCurva();
+});
+$("tu-curva-travar").addEventListener("click",()=>{
+  if(!tuEstado||!tuEstado.curva.length||tuSelecionado===null) return;
+  const ponto=tuEstado.curva.find(p=>p.indice===tuSelecionado);
+  if(!ponto) return;
+  const alvo=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
+    :ponto.base_mhz+ponto.offset_mhz;
+  for(const p of tuEstado.curva)
+    if(p.tensao_mv>=ponto.tensao_mv) tuEditados[p.indice]=alvo;
+  tuDesenharCurva(); tuInfoCurva();
+});
+$("tu-fancurva-ativa").addEventListener("change",tuDesenharFan);
+$("tu-manter-fechar").addEventListener("change",e=>{
+  enviar({cmd:"tuning-config",manter_ao_fechar:e.target.checked});
+});
+$("tu-aplicar-abrir").addEventListener("change",e=>{
+  enviar({cmd:"tuning-config",
+    aplicar_ao_abrir:e.target.value===""?null:parseInt(e.target.value,10)});
+});
+
+function tuMontarPerfis(){
+  const caixa=$("tu-perfis"); caixa.innerHTML="";
+  const perfis=(tuConfig&&tuConfig.perfis)||[null,null,null,null,null];
+  perfis.forEach((perfil,i)=>{
+    const linha=document.createElement("div"); linha.className="tu-perfil";
+    linha.innerHTML='<b>'+(i+1)+'</b>'+
+      '<input type="text" id="tu-perfil-nome-'+i+'" placeholder="Nome do perfil '+(i+1)+'" value="'+
+        esc(perfil?perfil.nome:"")+'">'+
+      '<button class="acao secundario" data-acao="salvar">Salvar atual</button>'+
+      '<button class="acao secundario" data-acao="aplicar" '+(perfil?"":"disabled")+'>Aplicar</button>'+
+      '<button class="acao secundario" data-acao="excluir" '+(perfil?"":"disabled")+'>Excluir</button>'+
+      '<span class="detalhe">'+(perfil?esc(tuResumoPerfil(perfil)):"vazio")+'</span>';
+    caixa.appendChild(linha);
+    linha.querySelectorAll("button").forEach(botao=>{
+      botao.addEventListener("click",()=>{
+        const acao=botao.dataset.acao;
+        if(acao==="salvar"){
+          const nome=$("tu-perfil-nome-"+i).value.trim()||("Perfil "+(i+1));
+          enviar({cmd:"tuning-perfil",acao:"salvar",indice:i,perfil:tuPerfilAtual(nome)});
+        }else if(acao==="aplicar"){
+          tuAplicarComAviso(null,()=>enviar({cmd:"tuning-perfil",acao:"aplicar",indice:i}));
+        }else{
+          enviar({cmd:"tuning-perfil",acao:"excluir",indice:i});
+        }
+      });
+    });
+  });
+}
+function tuResumoPerfil(p){
+  const partes=[];
+  if(p.core_offset_mhz) partes.push("núcleo "+(p.core_offset_mhz>0?"+":"")+p.core_offset_mhz+" MHz");
+  if(p.mem_offset_mhz) partes.push("memória "+(p.mem_offset_mhz>0?"+":"")+p.mem_offset_mhz+" MHz");
+  if(p.power_limit_pct&&p.power_limit_pct!==100) partes.push("power "+p.power_limit_pct+"%");
+  if(p.temp_limit_c) partes.push("temp "+p.temp_limit_c+" °C");
+  if(p.fan_manual_pct!==null&&p.fan_manual_pct!==undefined) partes.push("fan "+p.fan_manual_pct+"%");
+  if(p.curva_fan&&p.curva_fan.length) partes.push("curva de fan");
+  if(p.curva_vf&&p.curva_vf.length) partes.push(p.curva_vf.length+" ponto(s) VF");
+  return partes.length?partes.join(" · "):"padrão";
+}
+
+// --- editor da curva VF ---
+function tuEscalaCurva(canvas){
+  const curva=tuEstado?tuEstado.curva:[];
+  const tensoes=curva.map(p=>p.tensao_mv);
+  const freqs=curva.map(p=>Math.max(p.base_mhz+p.offset_mhz,
+    tuEditados[p.indice]||0));
+  const minT=Math.min.apply(null,tensoes), maxT=Math.max.apply(null,tensoes);
+  const minF=Math.max(0,Math.min.apply(null,freqs)-200);
+  const maxF=Math.max.apply(null,freqs)+200;
+  const margem={e:52,d:14,t:14,b:30};
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  return {minT,maxT,minF,maxF,margem,w,h,
+    x:t=>margem.e+(t-minT)/Math.max(1,(maxT-minT))*(w-margem.e-margem.d),
+    y:f=>h-margem.b-(f-minF)/Math.max(1,(maxF-minF))*(h-margem.t-margem.b),
+    freqDeY:y=>minF+(h-margem.b-y)/Math.max(1,(h-margem.t-margem.b))*(maxF-minF)};
+}
+function tuDesenharCurva(){
+  const canvas=$("tu-curva");
+  if(!canvas||canvas.offsetParent===null) return;
+  const dpr=window.devicePixelRatio||1;
+  canvas.width=canvas.clientWidth*dpr; canvas.height=canvas.clientHeight*dpr;
+  const ctx=canvas.getContext("2d"); ctx.scale(dpr,dpr);
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  ctx.clearRect(0,0,w,h);
+  if(!tuEstado||!tuEstado.curva||!tuEstado.curva.length){
+    ctx.fillStyle="#8fb0d8"; ctx.font="13px Segoe UI";
+    ctx.fillText(tuEstado&&!tuEstado.disponivel
+      ?"Sem GPU NVIDIA — curva indisponível neste PC."
+      :"Curva ainda não lida da placa.",16,28);
+    return;
+  }
+  const esc2=tuEscalaCurva(canvas), curva=tuEstado.curva;
+  ctx.strokeStyle="#22334f"; ctx.fillStyle="#8fb0d8"; ctx.font="11px Segoe UI";
+  for(let i=0;i<=4;i++){
+    const f=esc2.minF+(esc2.maxF-esc2.minF)*i/4, y=esc2.y(f);
+    ctx.beginPath(); ctx.moveTo(esc2.margem.e,y); ctx.lineTo(w-esc2.margem.d,y); ctx.stroke();
+    ctx.fillText(Math.round(f)+"",8,y+4);
+    const t=esc2.minT+(esc2.maxT-esc2.minT)*i/4, x=esc2.x(t);
+    ctx.fillText(Math.round(t)+" mV",x-16,h-10);
+  }
+  // fantasma: curva como está na placa
+  ctx.strokeStyle="rgba(143,176,216,.55)"; ctx.lineWidth=1.6; ctx.beginPath();
+  curva.forEach((p,i)=>{ const x=esc2.x(p.tensao_mv),y=esc2.y(p.base_mhz+p.offset_mhz);
+    if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.stroke();
+  // editada
+  ctx.strokeStyle="#2dd4bf"; ctx.lineWidth=2.2; ctx.beginPath();
+  curva.forEach((p,i)=>{
+    const alvo=tuEditados[p.indice]!==undefined?tuEditados[p.indice]:p.base_mhz+p.offset_mhz;
+    const x=esc2.x(p.tensao_mv),y=esc2.y(alvo);
+    if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.stroke();
+  // pontos
+  for(const p of curva){
+    const alvo=tuEditados[p.indice]!==undefined?tuEditados[p.indice]:p.base_mhz+p.offset_mhz;
+    const x=esc2.x(p.tensao_mv),y=esc2.y(alvo);
+    ctx.beginPath(); ctx.arc(x,y,p.indice===tuSelecionado?6:3.5,0,Math.PI*2);
+    ctx.fillStyle=p.indice===tuSelecionado?"#fbbf24":
+      (tuEditados[p.indice]!==undefined?"#5eead4":"#2dd4bf");
+    ctx.fill();
+  }
+  // ponto de operação ao vivo
+  const tensao=tuVivo.tensao_mv||tuEstado.tensao_mv;
+  const clock=ultimoEstado&&ultimoEstado.leitura.gpu.clock_grafico_mhz;
+  if(tensao&&clock){
+    const x=esc2.x(tensao),y=esc2.y(clock);
+    ctx.beginPath(); ctx.arc(x,y,7,0,Math.PI*2);
+    ctx.strokeStyle="#f472b6"; ctx.lineWidth=2.4; ctx.stroke();
+    ctx.fillStyle="#f472b6"; ctx.font="bold 11px Segoe UI";
+    ctx.fillText(clock+" MHz · "+tensao+" mV",Math.min(x+10,w-130),Math.max(y-10,14));
+  }
+}
+function tuInfoCurva(){
+  const info=$("tu-curva-info");
+  if(!tuEstado||!tuEstado.curva||!tuEstado.curva.length){
+    info.textContent=tuEstado&&!tuEstado.disponivel
+      ?"Sem GPU NVIDIA neste PC — nada para editar aqui."
+      :"Lendo a curva da placa…";
+    return;
+  }
+  const editados=Object.keys(tuEditados).length;
+  let texto=tuEstado.curva.length+" pontos editáveis lidos da placa · "+
+    editados+" editado(s) ainda não aplicado(s).";
+  const sel=tuEstado.curva.find(p=>p.indice===tuSelecionado);
+  if(sel){
+    const alvo=tuEditados[sel.indice]!==undefined?tuEditados[sel.indice]
+      :sel.base_mhz+sel.offset_mhz;
+    texto+=" Selecionado: "+sel.tensao_mv+" mV → "+alvo+" MHz (base "+
+      sel.base_mhz+" MHz, offset atual "+(sel.offset_mhz>=0?"+":"")+sel.offset_mhz+").";
+  }
+  info.textContent=texto;
+}
+function tuPontoPerto(canvas,evento){
+  if(!tuEstado||!tuEstado.curva.length) return null;
+  const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas);
+  const mx=evento.clientX-ret.left, my=evento.clientY-ret.top;
+  let melhor=null,dist=1e9;
+  for(const p of tuEstado.curva){
+    const alvo=tuEditados[p.indice]!==undefined?tuEditados[p.indice]:p.base_mhz+p.offset_mhz;
+    const d=Math.hypot(esc2.x(p.tensao_mv)-mx,esc2.y(alvo)-my);
+    if(d<dist){dist=d;melhor=p;}
+  }
+  return dist<26?melhor:null;
+}
+(function(){
+  const canvas=$("tu-curva");
+  canvas.addEventListener("pointerdown",e=>{
+    const ponto=tuPontoPerto(canvas,e); if(!ponto) return;
+    tuSelecionado=ponto.indice; tuArrastando=ponto.indice;
+    canvas.setPointerCapture(e.pointerId);
+    tuDesenharCurva(); tuInfoCurva();
+  });
+  canvas.addEventListener("pointermove",e=>{
+    if(tuArrastando===null||!tuEstado) return;
+    const ponto=tuEstado.curva.find(p=>p.indice===tuArrastando); if(!ponto) return;
+    const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas);
+    let alvo=Math.round(esc2.freqDeY(e.clientY-ret.top)/15)*15;
+    alvo=Math.max(1,Math.min(ponto.base_mhz+1000,alvo));
+    tuEditados[ponto.indice]=alvo;
+    tuDesenharCurva(); tuInfoCurva();
+  });
+  const soltar=()=>{ tuArrastando=null; };
+  canvas.addEventListener("pointerup",soltar);
+  canvas.addEventListener("pointercancel",soltar);
+  canvas.addEventListener("keydown",e=>{
+    if(!tuEstado||!tuEstado.curva.length) return;
+    const ordenada=tuEstado.curva.slice().sort((a,b)=>a.tensao_mv-b.tensao_mv);
+    let pos=ordenada.findIndex(p=>p.indice===tuSelecionado);
+    if(pos<0) pos=Math.floor(ordenada.length/2);
+    if(e.key==="ArrowLeft") pos=Math.max(0,pos-1);
+    else if(e.key==="ArrowRight") pos=Math.min(ordenada.length-1,pos+1);
+    else if(e.key==="ArrowUp"||e.key==="ArrowDown"){
+      const ponto=ordenada[pos];
+      const atual=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
+        :ponto.base_mhz+ponto.offset_mhz;
+      tuEditados[ponto.indice]=Math.max(1,Math.min(ponto.base_mhz+1000,
+        atual+(e.key==="ArrowUp"?15:-15)));
+    } else return;
+    tuSelecionado=ordenada[pos].indice;
+    e.preventDefault(); tuDesenharCurva(); tuInfoCurva();
+  });
+})();
+
+// --- editor da curva de fan ---
+function tuEscalaFan(canvas){
+  const margem={e:44,d:14,t:14,b:30}, w=canvas.clientWidth,h=canvas.clientHeight;
+  return {margem,w,h,
+    x:t=>margem.e+(t-20)/80*(w-margem.e-margem.d),
+    y:p=>h-margem.b-p/100*(h-margem.t-margem.b),
+    tempDeX:x=>20+(x-margem.e)/Math.max(1,(w-margem.e-margem.d))*80,
+    pctDeY:y=>(h-margem.b-y)/Math.max(1,(h-margem.t-margem.b))*100};
+}
+function tuDesenharFan(){
+  const canvas=$("tu-fancurva");
+  if(!canvas||canvas.offsetParent===null) return;
+  const dpr=window.devicePixelRatio||1;
+  canvas.width=canvas.clientWidth*dpr; canvas.height=canvas.clientHeight*dpr;
+  const ctx=canvas.getContext("2d"); ctx.scale(dpr,dpr);
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  ctx.clearRect(0,0,w,h);
+  const esc2=tuEscalaFan(canvas);
+  ctx.strokeStyle="#22334f"; ctx.fillStyle="#8fb0d8"; ctx.font="11px Segoe UI";
+  for(let i=0;i<=4;i++){
+    const p=i*25,y=esc2.y(p);
+    ctx.beginPath(); ctx.moveTo(esc2.margem.e,y); ctx.lineTo(w-esc2.margem.d,y); ctx.stroke();
+    ctx.fillText(p+"%",10,y+4);
+    const t=20+i*20,x=esc2.x(t);
+    ctx.fillText(t+" °C",x-14,h-10);
+  }
+  const ativa=$("tu-fancurva-ativa").checked;
+  ctx.strokeStyle=ativa?"#2dd4bf":"rgba(143,176,216,.5)"; ctx.lineWidth=2.2;
+  ctx.beginPath();
+  tuFanPontos.forEach((p,i)=>{ const x=esc2.x(p.temp_c),y=esc2.y(p.pct);
+    if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.stroke();
+  tuFanPontos.forEach((p,i)=>{
+    ctx.beginPath(); ctx.arc(esc2.x(p.temp_c),esc2.y(p.pct),i===tuFanSelecionado?6:4,0,Math.PI*2);
+    ctx.fillStyle=i===tuFanSelecionado?"#fbbf24":"#2dd4bf"; ctx.fill();
+  });
+  const temp=ultimoEstado&&ultimoEstado.leitura.gpu.temp_c;
+  if(temp!==null&&temp!==undefined){
+    const x=esc2.x(Math.max(20,Math.min(100,temp)));
+    ctx.strokeStyle="#f472b6"; ctx.lineWidth=1.6;
+    ctx.beginPath(); ctx.moveTo(x,esc2.margem.t); ctx.lineTo(x,h-esc2.margem.b); ctx.stroke();
+  }
+  const sel=tuFanPontos[tuFanSelecionado];
+  $("tu-fancurva-info").textContent=
+    (ativa?"Curva ativa ao aplicar. ":"Curva desligada (vale o slider). ")+
+    "Ponto selecionado: "+sel.temp_c+" °C → "+sel.pct+"%. "+
+    "Failsafe: 95 °C ou mais → 100% sempre.";
+}
+(function(){
+  const canvas=$("tu-fancurva");
+  canvas.addEventListener("pointerdown",e=>{
+    const ret=canvas.getBoundingClientRect(), esc2=tuEscalaFan(canvas);
+    const mx=e.clientX-ret.left,my=e.clientY-ret.top;
+    let melhor=-1,dist=1e9;
+    tuFanPontos.forEach((p,i)=>{
+      const d=Math.hypot(esc2.x(p.temp_c)-mx,esc2.y(p.pct)-my);
+      if(d<dist){dist=d;melhor=i;}
+    });
+    if(dist<28){ tuFanSelecionado=melhor; tuFanArrastando=melhor;
+      canvas.setPointerCapture(e.pointerId); tuDesenharFan(); }
+  });
+  canvas.addEventListener("pointermove",e=>{
+    if(tuFanArrastando===null) return;
+    const ret=canvas.getBoundingClientRect(), esc2=tuEscalaFan(canvas);
+    const ponto=tuFanPontos[tuFanArrastando];
+    const anterior=tuFanPontos[tuFanArrastando-1], proximo=tuFanPontos[tuFanArrastando+1];
+    ponto.temp_c=Math.round(Math.max(anterior?anterior.temp_c+1:20,
+      Math.min(proximo?proximo.temp_c-1:100,esc2.tempDeX(e.clientX-ret.left))));
+    ponto.pct=Math.round(Math.max(0,Math.min(100,esc2.pctDeY(e.clientY-ret.top))));
+    // monotônica visual
+    for(let i=1;i<tuFanPontos.length;i++)
+      if(tuFanPontos[i].pct<tuFanPontos[i-1].pct) tuFanPontos[i].pct=tuFanPontos[i-1].pct;
+    tuDesenharFan();
+  });
+  const soltar=()=>{ tuFanArrastando=null; };
+  canvas.addEventListener("pointerup",soltar);
+  canvas.addEventListener("pointercancel",soltar);
+})();
+
+// --- monitoramento + estado ---
+function tuMonitoramento(){
+  if(!ultimoEstado) return;
+  const G=ultimoEstado.leitura.gpu;
+  $("tu-m-clock").innerHTML=G.clock_grafico_mhz?num(G.clock_grafico_mhz,0)+"<small> MHz</small>":"sem leitura";
+  $("tu-m-clock-d").textContent=G.clock_memoria_mhz?"memória "+num(G.clock_memoria_mhz,0)+" MHz":"";
+  const tensao=tuVivo.tensao_mv||(tuEstado&&tuEstado.tensao_mv);
+  $("tu-m-tensao").innerHTML=tensao?num(tensao,0)+"<small> mV</small>":"sem leitura";
+  $("tu-m-temp").innerHTML=G.temp_c===null?"sem leitura":num(G.temp_c,0)+"<small> °C</small>";
+  $("tu-m-temp-d").textContent=tuEstado&&tuEstado.temp_limit_c?
+    "temp limit lido: "+tuEstado.temp_limit_c+" °C":"";
+  $("tu-m-uso").innerHTML=G.uso_pct===null?"sem leitura":num(G.uso_pct,0)+"<small>%</small>";
+  $("tu-m-uso-d").textContent=G.watts!==null&&G.watts!==undefined?
+    num(G.watts,0)+" W"+(G.limite_watts?" de "+num(G.limite_watts,0)+" W":""):"";
+  const fan=(tuVivo.fans&&tuVivo.fans[0])||(tuEstado&&tuEstado.fans&&tuEstado.fans[0]);
+  $("tu-m-fan").innerHTML=fan&&fan.nivel_pct!==null&&fan.nivel_pct!==undefined?
+    num(fan.nivel_pct,0)+"<small>%</small>":
+    (G.fan_pct!==null&&G.fan_pct!==undefined?num(G.fan_pct,0)+"<small>%</small>":"sem leitura");
+  $("tu-m-fan-d").textContent=fan?
+    (fan.rpm!==null&&fan.rpm!==undefined?num(fan.rpm,0)+" RPM":"")+
+    (fan.manual?" · manual":" · automático"):"";
+  $("tu-m-vram").innerHTML=G.vram_total?num(G.vram_usada/G.vram_total*100,0)+"<small>%</small>":"sem leitura";
+  $("tu-m-vram-d").textContent=G.vram_total?bytes(G.vram_usada)+" de "+bytes(G.vram_total):"";
+  tuEmpurrar("clock",G.clock_grafico_mhz); tuEmpurrar("tensao",tensao);
+  tuEmpurrar("temp",G.temp_c); tuEmpurrar("watts",G.watts);
+  tuEmpurrar("fan",fan?fan.nivel_pct:G.fan_pct);
+  tuEmpurrar("vram",G.vram_total?G.vram_usada/G.vram_total*100:null);
+  desenhar($("tu-g-clock"),[tuSeries.clock]);
+  desenhar($("tu-g-tensao"),[tuSeries.tensao]);
+  desenhar($("tu-g-temp"),[tuSeries.temp],110);
+  desenhar($("tu-g-watts"),[tuSeries.watts]);
+  desenhar($("tu-g-fan"),[tuSeries.fan],100);
+  desenhar($("tu-g-vram"),[tuSeries.vram],100);
+  tuDesenharCurva(); tuDesenharFan();
+}
+window.__tuning=function(m){
+  if(m.tipo==="vivo"){
+    tuVivo={tensao_mv:m.tensao_mv,fans:m.fans||[]};
+    if($("pg-tuning").classList.contains("ativa")) tuMonitoramento();
+    return;
+  }
+  tuEstado=m.estado; tuConfig=m.config;
+  const E=tuEstado;
+  $("tu-gpu").textContent=E.disponivel?(E.gpu_nome||"GPU NVIDIA"):"sem GPU NVIDIA";
+  let estado="";
+  if(!E.disponivel) estado=(E.motivo||"sem GPU NVIDIA")+
+    "\nEsta página só controla GPU NVIDIA; neste PC ela fica só de leitura honesta.";
+  else{
+    estado=(E.driver?"Driver "+E.driver+" · ":"")+
+      E.curva.length+" pontos da curva VF · "+E.fans.length+" fan(s) da GPU"+
+      (E.tensao_mv?" · tensão atual "+E.tensao_mv+" mV":" · tensão: sem leitura");
+    if(E.avisos&&E.avisos.length) estado+="\n⚠ "+E.avisos.join("\n⚠ ");
+  }
+  $("tu-estado").textContent=estado;
+  $("tu-aplicar").disabled=!E.disponivel;
+  $("tu-reset").disabled=!E.disponivel;
+  if(m.resultado&&m.resultado.linhas){
+    $("tu-resultado").textContent=m.resultado.linhas.map(l=>
+      (l.erro?"✗ ":"✓ ")+l.funcao+": pedido "+l.pedido+
+      (l.erro?" — "+l.erro:" → aceito "+l.aceito)).join("\n");
+    tuEditados={};
+  }
+  if(tuConfig){
+    $("tu-manter-fechar").checked=!!tuConfig.manter_ao_fechar;
+    $("tu-aplicar-abrir").value=
+      tuConfig.aplicar_ao_abrir===null||tuConfig.aplicar_ao_abrir===undefined
+        ?"":String(tuConfig.aplicar_ao_abrir);
+  }
+  tuMontarSliders(); tuMontarPerfis();
+  tuDesenharCurva(); tuInfoCurva(); tuDesenharFan(); tuMonitoramento();
+};
+
+window.addEventListener("resize", ()=>{ desenharTudo(); tuDesenharCurva(); tuDesenharFan(); });
 enviar({cmd:"pronto"});
 </script>
 </body>

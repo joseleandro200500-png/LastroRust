@@ -26,6 +26,10 @@ copiado — esta é uma recriação original em Rust.
 - **Controle de fans:** somente nos controles que o motor expõe,
   com piso de segurança, restauração ao automático ao fechar e
   failsafe térmico. Notebooks em geral não expõem controle de fan.
+- **Tuning GPU estilo Afterburner:** curva de tensão×frequência com
+  lock, offsets, power/temp limit, fan/curva de fan da GPU e perfis
+  1–5, só pelas APIs do driver oficial NVIDIA (NVAPI/NVML), faixa da
+  placa, leitura de volta e restauração ao fechar por padrão.
 
 Detalhes, limites e instruções completas em [LEIA-ME.md](LEIA-ME.md);
 componentes de terceiros em
