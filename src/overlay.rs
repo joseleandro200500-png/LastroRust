@@ -1,0 +1,755 @@
+//! Overlay completo tipo RivaTuner (0.5.0) — lógica pura.
+//!
+//! Sem injeção no jogo, sem hook, sem limitador de FPS. Quem mede
+//! os quadros é o PresentMon oficial da Intel (MIT, binário de
+//! console 2.6.1 sem modificação, embutido com hash conferido),
+//! rodando no componente elevado já existente e lendo eventos ETW
+//! fora do processo do jogo. Aqui fica o que é testável sem
+//! Windows: parser da linha CSV do PresentMon 2.6.1
+//! (--v2_metrics), estatísticas de frametime (FPS, 1% e 0,1%
+//! low), janela móvel, captura de sessão + CSV pt-BR, filtro de
+//! processo/jogo e configurações do overlay.
+
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+pub const PRESENTMON_VERSAO: &str = "2.6.1";
+pub const PRESENTMON_ARQUIVO: &str = "PresentMon-2.6.1-x64.exe";
+pub const PRESENTMON_SHA256: &str =
+    "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a";
+pub const MAX_LINHA_PRESENTMON: usize = 4096;
+pub const MAX_QUADROS_LOTE: usize = 2000;
+/// Janela móvel das estatísticas ao vivo (segundos de quadros).
+pub const JANELA_SEG: f64 = 20.0;
+pub const MAX_QUADROS_JANELA: usize = 20_000;
+pub const MAX_QUADROS_CAPTURA: usize = 2_000_000;
+
+// ---------------------------------------------------------------------
+// Configurações do overlay (persistidas em dados.json)
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricasOverlay {
+    #[serde(default = "sim")]
+    pub fps: bool,
+    #[serde(default = "sim")]
+    pub frametime: bool,
+    #[serde(default = "sim")]
+    pub grafico: bool,
+    #[serde(default = "sim")]
+    pub cpu: bool,
+    #[serde(default = "sim")]
+    pub gpu: bool,
+    #[serde(default = "sim")]
+    pub ram: bool,
+    #[serde(default = "sim")]
+    pub vram: bool,
+    #[serde(default = "sim")]
+    pub clocks: bool,
+}
+
+fn sim() -> bool {
+    true
+}
+
+impl Default for MetricasOverlay {
+    fn default() -> Self {
+        MetricasOverlay {
+            fps: true,
+            frametime: true,
+            grafico: true,
+            cpu: true,
+            gpu: true,
+            ram: true,
+            vram: true,
+            clocks: true,
+        }
+    }
+}
+
+/// Atalhos globais oferecidos (sem conflito comum conhecido).
+pub const ATALHOS_OVERLAY: &[&str] = &[
+    "Ctrl+Shift+O",
+    "Ctrl+Alt+O",
+    "Ctrl+Shift+F12",
+    "Alt+Shift+O",
+];
+pub const ATALHOS_CAPTURA: &[&str] = &[
+    "Ctrl+Shift+C",
+    "Ctrl+Alt+C",
+    "Ctrl+Shift+F11",
+    "Alt+Shift+C",
+];
+pub const CANTOS_OVERLAY: &[&str] = &[
+    "superior-esquerdo",
+    "superior-direito",
+    "inferior-esquerdo",
+    "inferior-direito",
+];
+pub const TAMANHOS_OVERLAY: &[&str] = &["pequeno", "medio", "grande"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigOverlay {
+    #[serde(default = "canto_padrao")]
+    pub canto: String,
+    #[serde(default = "tamanho_padrao")]
+    pub tamanho: String,
+    /// Opacidade do fundo do overlay (0,30 a 1,00).
+    #[serde(default = "opacidade_padrao")]
+    pub opacidade: f64,
+    #[serde(default)]
+    pub metricas: MetricasOverlay,
+    #[serde(default = "atalho_padrao")]
+    pub atalho: String,
+    #[serde(default = "atalho_captura_padrao")]
+    pub atalho_captura: String,
+    /// Só mostrar quando um jogo estiver em primeiro plano.
+    #[serde(default = "sim")]
+    pub so_jogo: bool,
+}
+
+fn canto_padrao() -> String {
+    "superior-esquerdo".into()
+}
+fn tamanho_padrao() -> String {
+    "medio".into()
+}
+fn opacidade_padrao() -> f64 {
+    0.82
+}
+fn atalho_padrao() -> String {
+    "Ctrl+Shift+O".into()
+}
+fn atalho_captura_padrao() -> String {
+    "Ctrl+Shift+C".into()
+}
+
+impl Default for ConfigOverlay {
+    fn default() -> Self {
+        ConfigOverlay {
+            canto: canto_padrao(),
+            tamanho: tamanho_padrao(),
+            opacidade: opacidade_padrao(),
+            metricas: MetricasOverlay::default(),
+            atalho: atalho_padrao(),
+            atalho_captura: atalho_captura_padrao(),
+            so_jogo: true,
+        }
+    }
+}
+
+impl ConfigOverlay {
+    pub fn validada(mut self) -> Self {
+        if !CANTOS_OVERLAY.contains(&self.canto.as_str()) {
+            self.canto = canto_padrao();
+        }
+        if !TAMANHOS_OVERLAY.contains(&self.tamanho.as_str()) {
+            self.tamanho = tamanho_padrao();
+        }
+        if !self.opacidade.is_finite() {
+            self.opacidade = opacidade_padrao();
+        }
+        self.opacidade = self.opacidade.clamp(0.30, 1.00);
+        if !ATALHOS_OVERLAY.contains(&self.atalho.as_str()) {
+            self.atalho = atalho_padrao();
+        }
+        if !ATALHOS_CAPTURA.contains(&self.atalho_captura.as_str())
+            || self.atalho_captura == self.atalho
+        {
+            self.atalho_captura = atalho_captura_padrao();
+        }
+        self
+    }
+
+    /// Escala do desenho conforme o tamanho escolhido.
+    pub fn escala(&self) -> f64 {
+        match self.tamanho.as_str() {
+            "pequeno" => 0.85,
+            "grande" => 1.25,
+            _ => 1.0,
+        }
+    }
+}
+
+/// (modificadores Win32, tecla virtual) de um atalho oferecido.
+/// MOD_ALT=0x1, MOD_CONTROL=0x2, MOD_SHIFT=0x4.
+pub fn atalho_teclas(atalho: &str) -> Option<(u32, u32)> {
+    const ALT: u32 = 0x1;
+    const CTRL: u32 = 0x2;
+    const SHIFT: u32 = 0x4;
+    match atalho {
+        "Ctrl+Shift+O" => Some((CTRL | SHIFT, 0x4F)),
+        "Ctrl+Alt+O" => Some((CTRL | ALT, 0x4F)),
+        "Ctrl+Shift+F12" => Some((CTRL | SHIFT, 0x7B)),
+        "Alt+Shift+O" => Some((ALT | SHIFT, 0x4F)),
+        "Ctrl+Shift+C" => Some((CTRL | SHIFT, 0x43)),
+        "Ctrl+Alt+C" => Some((CTRL | ALT, 0x43)),
+        "Ctrl+Shift+F11" => Some((CTRL | SHIFT, 0x7A)),
+        "Alt+Shift+C" => Some((ALT | SHIFT, 0x43)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Quadro do PresentMon 2.6.1 (--v2_metrics)
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuadroPresente {
+    pub aplicativo: String,
+    pub pid: u32,
+    /// CPUStartTime (segundos desde o início da captura).
+    pub tempo_s: f64,
+    /// FrameTime (ms entre quadros).
+    pub frame_ms: f64,
+    /// DisplayedTime (ms); None quando o CSV traz NA.
+    pub exibido_ms: Option<f64>,
+    pub modo: String,
+}
+
+/// Índices das colunas que usamos, lidos do cabeçalho real do CSV
+/// (nunca posição chutada).
+#[derive(Debug, Clone)]
+pub struct CabecalhoPresentMon {
+    aplicativo: usize,
+    pid: usize,
+    tempo: usize,
+    frame: usize,
+    exibido: Option<usize>,
+    modo: Option<usize>,
+    total: usize,
+}
+
+impl CabecalhoPresentMon {
+    pub fn de_linha(linha: &str) -> Option<CabecalhoPresentMon> {
+        if linha.len() > MAX_LINHA_PRESENTMON {
+            return None;
+        }
+        let colunas: Vec<&str> = linha.trim().split(',').map(|c| c.trim()).collect();
+        let achar = |nome: &str| colunas.iter().position(|c| *c == nome);
+        Some(CabecalhoPresentMon {
+            aplicativo: achar("Application")?,
+            pid: achar("ProcessID")?,
+            tempo: achar("CPUStartTime")?,
+            frame: achar("FrameTime")?,
+            exibido: achar("DisplayedTime"),
+            modo: achar("PresentMode"),
+            total: colunas.len(),
+        })
+    }
+}
+
+fn texto_limpo(texto: &str, max: usize) -> Option<String> {
+    let limpo: String = texto.chars().filter(|c| !c.is_control()).collect();
+    let limpo = limpo.trim().to_string();
+    if limpo.is_empty() || limpo.chars().count() > max {
+        None
+    } else {
+        Some(limpo)
+    }
+}
+
+fn numero_csv(texto: &str) -> Option<f64> {
+    let valor: f64 = texto.trim().parse().ok()?;
+    if valor.is_finite() {
+        Some(valor)
+    } else {
+        None
+    }
+}
+
+/// FrameTime sã: entre 0,01 ms e 1000 ms (1 a 100.000 FPS).
+pub fn frame_ms_valido(valor: f64) -> bool {
+    valor.is_finite() && (0.01..=1000.0).contains(&valor)
+}
+
+impl CabecalhoPresentMon {
+    pub fn analisar_linha(&self, linha: &str) -> Option<QuadroPresente> {
+        if linha.len() > MAX_LINHA_PRESENTMON {
+            return None;
+        }
+        let campos: Vec<&str> = linha.trim().split(',').collect();
+        if campos.len() != self.total {
+            return None;
+        }
+        let aplicativo = texto_limpo(campos[self.aplicativo], 120)?;
+        let pid: u32 = campos[self.pid].trim().parse().ok()?;
+        if pid == 0 {
+            return None;
+        }
+        let tempo_s = numero_csv(campos[self.tempo])?;
+        if !(0.0..=86_400.0 * 7.0).contains(&tempo_s) {
+            return None;
+        }
+        let frame_ms = numero_csv(campos[self.frame])?;
+        if !frame_ms_valido(frame_ms) {
+            return None;
+        }
+        let exibido_ms = self
+            .exibido
+            .and_then(|i| numero_csv(campos[i]))
+            .filter(|v| frame_ms_valido(*v));
+        let modo = self
+            .modo
+            .and_then(|i| texto_limpo(campos[i], 80))
+            .unwrap_or_default();
+        Some(QuadroPresente {
+            aplicativo,
+            pid,
+            tempo_s,
+            frame_ms,
+            exibido_ms,
+            modo,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Estatísticas de frametime
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct EstatisticasQuadros {
+    pub quadros: usize,
+    pub fps_medio: f64,
+    pub frametime_medio_ms: f64,
+    pub frametime_max_ms: f64,
+    /// FPS médio do pior 1% dos quadros.
+    pub low_1_fps: f64,
+    /// FPS médio do pior 0,1% dos quadros.
+    pub low_01_fps: f64,
+}
+
+/// Low percentual: média dos piores `fracao` frametimes convertida
+/// em FPS (método usual de 1% / 0,1% low).
+fn low_fps(ordenados_desc: &[f64], fracao: f64) -> f64 {
+    if ordenados_desc.is_empty() {
+        return 0.0;
+    }
+    let quantidade = ((ordenados_desc.len() as f64 * fracao).ceil() as usize)
+        .clamp(1, ordenados_desc.len());
+    let soma: f64 = ordenados_desc[..quantidade].iter().sum();
+    let media = soma / quantidade as f64;
+    if media > 0.0 {
+        1000.0 / media
+    } else {
+        0.0
+    }
+}
+
+pub fn estatisticas_frame_ms(frame_ms: &[f64]) -> Option<EstatisticasQuadros> {
+    let validos: Vec<f64> = frame_ms
+        .iter()
+        .copied()
+        .filter(|v| frame_ms_valido(*v))
+        .collect();
+    if validos.is_empty() {
+        return None;
+    }
+    let soma: f64 = validos.iter().sum();
+    let media = soma / validos.len() as f64;
+    let mut desc = validos.clone();
+    desc.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    Some(EstatisticasQuadros {
+        quadros: validos.len(),
+        fps_medio: if media > 0.0 { 1000.0 / media } else { 0.0 },
+        frametime_medio_ms: media,
+        frametime_max_ms: desc[0],
+        low_1_fps: low_fps(&desc, 0.01),
+        low_01_fps: low_fps(&desc, 0.001),
+    })
+}
+
+/// Janela móvel de quadros de um processo (chegada monotônica em
+/// ms de quem chama; lógica pura).
+#[derive(Debug, Clone, Default)]
+pub struct JanelaQuadros {
+    quadros: VecDeque<(u64, f64)>,
+}
+
+impl JanelaQuadros {
+    pub fn nova() -> Self {
+        JanelaQuadros::default()
+    }
+
+    pub fn registrar(&mut self, chegada_ms: u64, frame_ms: f64) {
+        if !frame_ms_valido(frame_ms) {
+            return;
+        }
+        self.quadros.push_back((chegada_ms, frame_ms));
+        self.podar(chegada_ms);
+    }
+
+    pub fn podar(&mut self, agora_ms: u64) {
+        let corte = agora_ms.saturating_sub((JANELA_SEG * 1000.0) as u64);
+        while let Some((chegada, _)) = self.quadros.front() {
+            if *chegada < corte {
+                self.quadros.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.quadros.len() > MAX_QUADROS_JANELA {
+            self.quadros.pop_front();
+        }
+    }
+
+    pub fn limpar(&mut self) {
+        self.quadros.clear();
+    }
+
+    pub fn quantidade(&self) -> usize {
+        self.quadros.len()
+    }
+
+    pub fn ultimo_chegada_ms(&self) -> Option<u64> {
+        self.quadros.back().map(|(chegada, _)| *chegada)
+    }
+
+    pub fn estatisticas(&self) -> Option<EstatisticasQuadros> {
+        let valores: Vec<f64> = self.quadros.iter().map(|(_, f)| *f).collect();
+        estatisticas_frame_ms(&valores)
+    }
+
+    /// Últimos `maximo` frametimes para o gráfico.
+    pub fn grafico(&self, maximo: usize) -> Vec<f64> {
+        let inicio = self.quadros.len().saturating_sub(maximo);
+        self.quadros
+            .iter()
+            .skip(inicio)
+            .map(|(_, f)| *f)
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Filtro de processo / jogo
+// ---------------------------------------------------------------------
+
+/// Processos do sistema/interface que nunca são "o jogo".
+pub const NAO_E_JOGO: &[&str] = &[
+    "dwm.exe",
+    "explorer.exe",
+    "lastrorust.exe",
+    "lastrosensores.exe",
+    "presentmon-2.6.1-x64.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "startmenuexperiencehost.exe",
+    "widgets.exe",
+    "widgetservice.exe",
+    "msedgewebview2.exe",
+    "lockapp.exe",
+    "logonui.exe",
+    "csrss.exe",
+    "smss.exe",
+    "winlogon.exe",
+    "fontdrvhost.exe",
+    "ctfmon.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "windowsterminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+];
+
+pub fn eh_candidato_jogo(nome: &str) -> bool {
+    let minusculo = nome.trim().to_ascii_lowercase();
+    !minusculo.is_empty()
+        && minusculo.ends_with(".exe")
+        && !NAO_E_JOGO.contains(&minusculo.as_str())
+}
+
+/// Escolhe o processo-alvo do overlay.
+///
+/// - Se o processo em primeiro plano está apresentando quadros
+///   (frame recente) e é candidato, ele é o alvo.
+/// - Com `so_jogo`, sem jogo em primeiro plano não há alvo
+///   (overlay some).
+/// - Sem `so_jogo`, cai para o candidato que apresentou por
+///   último (ex.: olhando o Lastro Rust com o jogo atrás).
+pub fn escolher_alvo(
+    primeiro_plano: Option<(u32, &str)>,
+    recentes: &[(u32, String, u64)], // (pid, nome, ultima chegada ms)
+    agora_ms: u64,
+    so_jogo: bool,
+) -> Option<(u32, String)> {
+    let recente = |chegada: u64| agora_ms.saturating_sub(chegada) <= 2000;
+    if let Some((pid, nome)) = primeiro_plano {
+        if eh_candidato_jogo(nome)
+            && recentes
+                .iter()
+                .any(|(p, _, chegada)| *p == pid && recente(*chegada))
+        {
+            return Some((pid, nome.to_string()));
+        }
+        if so_jogo {
+            return None;
+        }
+    } else if so_jogo {
+        return None;
+    }
+    recentes
+        .iter()
+        .filter(|(_, nome, chegada)| eh_candidato_jogo(nome) && recente(*chegada))
+        .max_by_key(|(_, _, chegada)| *chegada)
+        .map(|(pid, nome, _)| (*pid, nome.clone()))
+}
+
+// ---------------------------------------------------------------------
+// Captura de sessão
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResultadoCaptura {
+    pub aplicativo: String,
+    pub duracao_seg: f64,
+    pub estatisticas: EstatisticasQuadros,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Captura {
+    pub aplicativo: String,
+    pub quadros: Vec<(f64, f64, Option<f64>)>, // (tempo rel. ms, frame ms, exibido ms)
+    inicio_ms: Option<u64>,
+}
+
+impl Captura {
+    pub fn iniciar(aplicativo: &str, agora_ms: u64) -> Captura {
+        Captura {
+            aplicativo: aplicativo.to_string(),
+            quadros: Vec::new(),
+            inicio_ms: Some(agora_ms),
+        }
+    }
+
+    pub fn ativa(&self) -> bool {
+        self.inicio_ms.is_some()
+    }
+
+    pub fn registrar(&mut self, agora_ms: u64, frame_ms: f64, exibido_ms: Option<f64>) {
+        let Some(inicio) = self.inicio_ms else {
+            return;
+        };
+        if !frame_ms_valido(frame_ms) || self.quadros.len() >= MAX_QUADROS_CAPTURA {
+            return;
+        }
+        self.quadros.push((
+            agora_ms.saturating_sub(inicio) as f64,
+            frame_ms,
+            exibido_ms.filter(|v| frame_ms_valido(*v)),
+        ));
+    }
+
+    pub fn cancelar(&mut self) {
+        self.inicio_ms = None;
+    }
+
+    pub fn parar(&mut self, agora_ms: u64) -> Option<ResultadoCaptura> {
+        let inicio = self.inicio_ms.take()?;
+        let valores: Vec<f64> = self.quadros.iter().map(|(_, f, _)| *f).collect();
+        Some(ResultadoCaptura {
+            aplicativo: self.aplicativo.clone(),
+            duracao_seg: agora_ms.saturating_sub(inicio) as f64 / 1000.0,
+            estatisticas: estatisticas_frame_ms(&valores)?,
+        })
+    }
+
+    /// CSV pt-BR da captura (separador ; e decimal com vírgula).
+    pub fn csv(&self) -> String {
+        let mut saida = String::from("tempo_ms;frametime_ms;fps;exibido_ms\n");
+        for (tempo, frame, exibido) in &self.quadros {
+            saida.push_str(&format!(
+                "{};{};{};{}\n",
+                crate::formatar_numero(*tempo, 1),
+                crate::formatar_numero(*frame, 3),
+                crate::formatar_numero(1000.0 / frame, 1),
+                exibido
+                    .map(|v| crate::formatar_numero(v, 3))
+                    .unwrap_or_default(),
+            ));
+        }
+        saida
+    }
+}
+
+// ---------------------------------------------------------------------
+// Estado visível do overlay
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EstadoOverlay {
+    Desligado,
+    AguardandoUac,
+    Ativando,
+    Ativo,
+    Erro,
+}
+
+impl EstadoOverlay {
+    pub fn texto(&self) -> &'static str {
+        match self {
+            EstadoOverlay::Desligado => "desligado",
+            EstadoOverlay::AguardandoUac => "aguardando aprovação no Windows (UAC)",
+            EstadoOverlay::Ativando => "ativando o overlay",
+            EstadoOverlay::Ativo => "ativo",
+            EstadoOverlay::Erro => "erro",
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    // Cabeçalho real do PresentMon 2.6.1 com --v2_metrics
+    // (PresentMon/CsvOutput.cpp da tag v2.6.1, track display/gpu/
+    // input ligados, sem frame type/hybrid/app timing).
+    const CABECALHO: &str = "Application,ProcessID,SwapChainAddress,PresentRuntime,\
+        SyncInterval,PresentFlags,AllowsTearing,PresentMode,CPUStartTime,FrameTime,\
+        CPUBusy,CPUWait,GPULatency,GPUTime,GPUBusy,GPUWait,DisplayLatency,\
+        DisplayedTime,AnimationError,AnimationTime,MsFlipDelay,\
+        AllInputToPhotonLatency,ClickToPhotonLatency";
+
+    fn linha(frame_ms: &str, exibido: &str) -> String {
+        format!(
+            "PathOfExile.exe,4242,0x0000000000000001,DXGI,0,0,1,\
+             Hardware: Independent Flip,12.345678,{frame_ms},4.1,12.5,\
+             0.5,8.0,7.5,0.5,20.0,{exibido},0.1,12.3,0.0,25.0,25.0"
+        )
+    }
+
+    #[test]
+    fn parser_presentmon_261() {
+        let cabecalho = CabecalhoPresentMon::de_linha(CABECALHO).unwrap();
+        let quadro = cabecalho.analisar_linha(&linha("16.666667", "16.700000")).unwrap();
+        assert_eq!(quadro.aplicativo, "PathOfExile.exe");
+        assert_eq!(quadro.pid, 4242);
+        assert!((quadro.tempo_s - 12.345678).abs() < 1e-9);
+        assert!((quadro.frame_ms - 16.666667).abs() < 1e-9);
+        assert_eq!(quadro.exibido_ms, Some(16.7));
+        assert_eq!(quadro.modo, "Hardware: Independent Flip");
+        // Quadro não exibido: DisplayedTime NA vira None.
+        let nao_exibido = cabecalho.analisar_linha(&linha("8.333333", "NA")).unwrap();
+        assert_eq!(nao_exibido.exibido_ms, None);
+        // Lixo é recusado, nunca vira número.
+        assert!(cabecalho.analisar_linha("lixo").is_none());
+        assert!(cabecalho.analisar_linha(&linha("99999", "1")).is_none());
+        assert!(cabecalho.analisar_linha(&linha("NA", "1")).is_none());
+        assert!(CabecalhoPresentMon::de_linha("Application,ProcessID").is_none());
+    }
+
+    #[test]
+    fn estatisticas_e_lows() {
+        // 1000 quadros a 10 ms (100 FPS) + 10 quadros a 100 ms.
+        let mut valores = vec![10.0; 1000];
+        valores.extend(vec![100.0; 10]);
+        let stats = estatisticas_frame_ms(&valores).unwrap();
+        assert_eq!(stats.quadros, 1010);
+        assert!((stats.frametime_medio_ms - 11000.0 / 1010.0).abs() < 1e-9);
+        assert!((stats.fps_medio - 1000.0 / (11000.0 / 1010.0)).abs() < 1e-9);
+        assert_eq!(stats.frametime_max_ms, 100.0);
+        // Pior 1% = 11 quadros (10 de 100 ms + 1 de 10 ms).
+        let esperado_1 = 1000.0 / ((10.0 * 100.0 + 10.0) / 11.0);
+        assert!((stats.low_1_fps - esperado_1).abs() < 1e-9);
+        // Pior 0,1% = 2 quadros de 100 ms = 10 FPS.
+        assert!((stats.low_01_fps - 10.0).abs() < 1e-9);
+        assert!(estatisticas_frame_ms(&[]).is_none());
+        assert!(estatisticas_frame_ms(&[f64::NAN, -1.0]).is_none());
+    }
+
+    #[test]
+    fn janela_movel_poda_e_grafico() {
+        let mut janela = JanelaQuadros::nova();
+        janela.registrar(0, 16.7);
+        janela.registrar(1000, 16.7);
+        janela.registrar(2000, 33.3);
+        assert_eq!(janela.quantidade(), 3);
+        // 21 s depois, os quadros velhos saem da janela de 20 s.
+        janela.registrar(23_000, 16.7);
+        assert_eq!(janela.quantidade(), 1);
+        assert_eq!(janela.ultimo_chegada_ms(), Some(23_000));
+        let grafico = janela.grafico(120);
+        assert_eq!(grafico, vec![16.7]);
+        janela.limpar();
+        assert!(janela.estatisticas().is_none());
+    }
+
+    #[test]
+    fn filtro_de_jogo() {
+        assert!(eh_candidato_jogo("PathOfExile.exe"));
+        assert!(!eh_candidato_jogo("dwm.exe"));
+        assert!(!eh_candidato_jogo("EXPLORER.EXE"));
+        assert!(!eh_candidato_jogo("LastroRust.exe"));
+        assert!(!eh_candidato_jogo("sem-extensao"));
+        let recentes = vec![
+            (4242u32, "PathOfExile.exe".to_string(), 9_500u64),
+            (100u32, "dwm.exe".to_string(), 9_900u64),
+        ];
+        // Jogo em primeiro plano apresentando: alvo é ele.
+        assert_eq!(
+            escolher_alvo(Some((4242, "PathOfExile.exe")), &recentes, 10_000, true),
+            Some((4242, "PathOfExile.exe".to_string()))
+        );
+        // Área de trabalho em primeiro plano + só jogo: sem alvo.
+        assert_eq!(
+            escolher_alvo(Some((100, "explorer.exe")), &recentes, 10_000, true),
+            None
+        );
+        // Sem só-jogo: cai para o jogo recente atrás.
+        assert_eq!(
+            escolher_alvo(Some((100, "explorer.exe")), &recentes, 10_000, false),
+            Some((4242, "PathOfExile.exe".to_string()))
+        );
+        // Quadro velho demais não conta.
+        assert_eq!(
+            escolher_alvo(Some((4242, "PathOfExile.exe")), &recentes, 20_000, true),
+            None
+        );
+    }
+
+    #[test]
+    fn captura_e_csv() {
+        let mut captura = Captura::iniciar("Jogo.exe", 1000);
+        captura.registrar(1000, 10.0, Some(10.0));
+        captura.registrar(1010, 20.0, None);
+        captura.registrar(1030, 99999.0, None); // inválido, fora
+        let csv = captura.csv();
+        assert!(csv.starts_with("tempo_ms;frametime_ms;fps;exibido_ms\n"));
+        assert!(csv.contains("0,0;10,000;100,0;10,000"));
+        assert!(csv.contains("10,0;20,000;50,0;"));
+        let resultado = captura.parar(2000).unwrap();
+        assert_eq!(resultado.aplicativo, "Jogo.exe");
+        assert!((resultado.duracao_seg - 1.0).abs() < 1e-9);
+        assert_eq!(resultado.estatisticas.quadros, 2);
+        assert!((resultado.estatisticas.fps_medio - 1000.0 / 15.0).abs() < 1e-9);
+        assert!(!captura.ativa());
+    }
+
+    #[test]
+    fn config_overlay_validada() {
+        let maluca = ConfigOverlay {
+            canto: "meio".into(),
+            tamanho: "gigante".into(),
+            opacidade: 5.0,
+            atalho: "F1".into(),
+            atalho_captura: "Ctrl+Shift+O".into(),
+            ..ConfigOverlay::default()
+        }
+        .validada();
+        assert_eq!(maluca.canto, "superior-esquerdo");
+        assert_eq!(maluca.tamanho, "medio");
+        assert_eq!(maluca.opacidade, 1.0);
+        assert_eq!(maluca.atalho, "Ctrl+Shift+O");
+        // Atalho de captura igual ao do overlay volta ao padrão.
+        assert_eq!(maluca.atalho_captura, "Ctrl+Shift+C");
+        assert_eq!(atalho_teclas("Ctrl+Shift+O"), Some((0x6, 0x4F)));
+        assert_eq!(atalho_teclas("Ctrl+Shift+F11"), Some((0x6, 0x7A)));
+        assert_eq!(atalho_teclas("F1"), None);
+        assert_eq!(ConfigOverlay::default().escala(), 1.0);
+    }
+}

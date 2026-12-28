@@ -1,0 +1,263 @@
+# Lastro Rust 0.5.0 — Edição Leandro
+
+Monitor de hardware **universal** para Windows 10/11 de 64 bits:
+lê sensores em qualquer PC, sem código feito para uma placa só.
+Interface e núcleo em Rust original (tao + wry/WebView2); os
+sensores completos são um componente opcional declarado — não é
+"100% Rust", e está dito na tela Sobre.
+
+**Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
+de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
+copiado — esta é uma recriação original.
+
+## Modos
+
+- **Normal (padrão):** sem serviço, sem administrador, sem driver.
+  CPU/RAM/discos/rede/processos ao vivo, GPU NVIDIA pela
+  NVML, histórico local de 7 dias, energia/custo só da GPU, alertas.
+  A única rede é a verificação de atualização (abaixo), desligável.
+- **Sensores completos (opcional):** página **Sensores** → botão
+  "Ativar sensores completos" → o Windows pede UAC uma vez e sobe
+  um componente separado (`LastroSensores.exe`, código nosso em C#
+  .NET Framework 4.7.2) usando a biblioteca open source
+  **LibreHardwareMonitorLib 0.9.6** (MPL-2.0, sem modificação) com o
+  driver oficial assinado **PawnIO 2.2.0** (GPL-2.0). Árvore
+  genérica de sensores: CPU (temperatura/potência/clocks/carga),
+  placa-mãe (temperaturas, fans RPM, voltagens), GPU, memória,
+  discos/NVMe, controladores. Leitura é o padrão; escrita só na
+  página Fans (abaixo). Temperatura da CPU entra em Início, Temperaturas,
+  Histórico (gráfico + CSV) e nos alertas. Recusar o UAC ou
+  desativar volta ao modo normal, sem fechar o programa.
+- **Overlay em jogo (opcional, novo na 0.3.0):** página **Overlay**
+  → "Ativar overlay". Tipo RivaTuner — FPS, frametime médio com
+  gráfico, 1% e 0,1% low (janela móvel de 20 s), CPU uso/temp,
+  GPU uso/temp/watts, RAM, VRAM e clocks — **sem injetar nada no
+  jogo, sem hook e sem limitador de FPS**. Quem mede os quadros é
+  o **PresentMon oficial da Intel 2.6.1** (MIT, binário de console
+  sem modificação, SHA-256 e Authenticode conferidos antes de
+  rodar), lendo eventos ETW fora do processo do jogo, dentro do
+  mesmo componente elevado dos sensores (um UAC só para os dois;
+  ativar só o overlay também sobe o componente). A janela do
+  overlay é Win32 nativa em Rust: transparente, click-through,
+  sempre por cima, sem roubar foco, redesenho ~10x/s e escala por
+  DPI (4K incluso). Canto (4 opções), tamanho, opacidade,
+  métricas liga/desliga, atalho global mostrar/esconder (padrão
+  Ctrl+Shift+O), "só com jogo em primeiro plano" e captura de
+  sessão (botão ou atalho, padrão Ctrl+Shift+C; resultado com
+  média/1%/0,1% low/frametime médio e máximo; CSV pt-BR para
+  Downloads). Configurações em `dados.json`, salvas na mutação e
+  restauradas ao reabrir. Troca de jogo é detectada pelo processo
+  em primeiro plano sem reiniciar a captura ETW. Sem os sensores
+  completos, mostra o que o modo normal lê (GPU NVML etc.) e
+  nomeia o que falta.
+
+- **Atualização automática (novo na 0.5.0):** ao abrir (depois que
+  a janela sobe) e a cada 6 horas, consulta a release mais recente
+  de `github.com/joseleandro200500-png/LastroRust` (API pública do
+  GitHub, sem token, sem telemetria — é a **única** chamada de
+  rede do programa e dá para desligar em **Configurações →
+  Atualização**). Achando versão maior, baixa em segundo plano o
+  asset do modo detectado (instalado → `LastroRust-Instalador.exe`;
+  portátil → `LastroRust.exe`) junto do `.sha256` correspondente e
+  **confere o SHA-256 antes de oferecer** — hash errado descarta o
+  arquivo e nunca oferece. Pronta, aparece um aviso discreto
+  "Atualização X.Y.Z pronta" com **Reiniciar para atualizar** e
+  **Depois** (página Sobre/Configurações também mostram o estado e
+  têm **Verificar agora**). Aplicar é só no clique: restaura os
+  fans ao automático, encerra o componente, troca com backup da
+  versão anterior e relança; se a troca falhar, o backup volta e a
+  abertura seguinte avisa. **Nunca aplica sozinho, nunca fecha
+  forçado.** Sem rede ou sem o repositório publicado, a
+  verificação só registra no log e segue, sem popup de erro.
+- **Controle de fans (opcional, novo na 0.4.0):** página **Fans**
+  (exige os sensores completos ativos). Lista os controles que o
+  motor expõe neste PC (placa-mãe, GPU, controladores) com nome,
+  hardware, modo atual, percentual lido e RPM casado quando o
+  casamento é seguro — sem casamento, mostra só o controle, sem
+  RPM inventado. Slider 0–100% + número, **Aplicar** e
+  **Automático** por fan e **Voltar todos ao automático**.
+  Proteções: piso de 20% (abaixo só marcando explicitamente
+  "permitir abaixo de 20%", com aviso); **fechar o programa,
+  desativar os sensores ou encerrar a sessão restaura todos os
+  fans comandados ao automático antes de sair** (o componente
+  também restaura se o pipe de comandos fechar ou o app morrer);
+  **failsafe térmico** — temperatura de CPU (ou GPU, no fan da
+  GPU) acima de 95 °C com fan manual abaixo de 100% sobe para
+  100% e avisa na página/log, voltando ao escolhido abaixo de
+  90 °C; percentual aplicado fica lembrado em `dados.json`, mas
+  **não é reaplicado sozinho** ao abrir — só pelo botão
+  "Reaplicar salvos" ou pela opção "reaplicar ao ativar
+  sensores", desligada por padrão. Se o motor não expuser nenhum
+  controle (comum em notebook), a página diz isso honestamente e
+  a leitura continua normal. Curva por temperatura fica fora
+  desta versão (manual + automático + failsafe).
+
+O PawnIO já vem embutido (funciona offline em outro PC) e só
+instala no clique, com SHA-256 e assinatura Authenticode
+conferidos antes e a janela oficial dele aparecendo — nada
+silencioso, nada de site não oficial. Ele é compartilhado com
+outros programas (FanControl etc.): desinstalar o Lastro Rust
+**não** remove o PawnIO. Licenças, versões e hashes em
+`THIRD-PARTY-NOTICES.md`.
+
+**Correção da 0.2.1 (preservada):** a 0.2.0 matava o componente de sensores se
+a abertura do motor passasse de 8 segundos (primeira execução,
+Defender varrendo as DLLs, discos acordando) — bug nosso de
+timeout, visto no PC do Leandro. Agora a abertura tem prazo de
+90 segundos com o tempo e a etapa na tela ("abrindo os
+sensores… Xs"), o componente manda sinal de vida a cada 2 s
+enquanto abre, e só depois do primeiro quadro vale o heartbeat
+de 15 s sem leitura. Se falhar, a página Sensores mostra a etapa
+onde parou e as últimas linhas do log.
+
+**Correção da 0.3.1:** na 0.3.0, ligar o overlay com os sensores
+ativos derrubava os dois no PC do Leandro: o PresentMon capturava
+quadros de todos os processos e inundava o canal único com o
+componente — o quadro de sensores ficava atrás da fila, o
+heartbeat de 15 s expirava e a sessão inteira era desativada.
+Agora o overlay filtra na origem (só os quadros do jogo-alvo
+atravessam, com um resumo leve de candidatos 1x/s para detectar o
+jogo), sensores têm prioridade sobre quadros no canal, lote velho
+de overlay é descartado sob pressão em vez de atrasar sensores, e
+as falhas são independentes de verdade: um canal parado reinicia
+só ele (até 3 tentativas, com a etapa e o trecho do log na tela) e
+o outro continua; a sessão inteira só cai se o componente sumir.
+
+**Correção da 0.3.2:** no notebook do Leandro (Intel UHD 620,
+SSD SSSTC), o motor de sensores abria mas a primeira leitura
+pendurava até o teto de 90 s sem nenhum quadro — algum hardware
+não responde ao Update. Agora cada categoria (CPU, placa-mãe,
+GPU, memória primeiro; Storage e controladores por último)
+atualiza em thread própria com limite (10 s na primeira leitura,
+5 s nas seguintes): quem estourar entra em quarentena na sessão,
+é pulada nos ciclos seguintes e a página Sensores avisa nomeando
+a peça ("X não respondeu e foi pulada nesta sessão"), enquanto o
+resto entrega quadro parcial normalmente. O log registra
+antes/depois de cada categoria na primeira leitura, com os ms.
+
+**Correção da 0.3.3:** o log do notebook provou que o problema
+não era sensor nem categoria: o componente enviava estado a cada
+2 s e quadro a cada 1 s, mas o app só processava os dados do pipe
+em rajadas a cada 15 s, quando escrevia um comando — a leitura
+por PeekNamedPipe não enxergava os dados entre rajadas. Agora uma
+thread leitora mantém uma leitura assíncrona permanente no pipe e
+entrega os pedaços ao gerenciador por canal interno; o log de
+ritmo registra bytes e linhas lidos a cada 10 s para provar o
+fluxo contínuo.
+
+**Correção da 0.3.4:** a leitura assíncrona da 0.3.3 também não
+entregou no notebook (só o "olá" chegou; o comando "parar"
+atravessava, os dados não). O transporte foi refeito do jeito
+mais simples: dois pipes locais síncronos separados por direção
+— dados (componente escreve, app lê bloqueado) e comandos (app
+escreve, componente lê) — sem nenhuma operação assíncrona de
+pipe. O log de ritmo agora sai a cada 10 s mesmo com zero
+bytes/linhas na janela, para a falha nunca ficar muda no log.
+
+## Limites honestos
+
+- Placa sem mapeamento conhecido no motor pode mostrar nome
+  genérico ("Temperature #3") ou faltar algum sensor. Ausência é
+  "sem leitura" com motivo, nunca zero inventado.
+- Sem PawnIO instalado, temperatura de CPU e sensores da
+  placa-mãe podem não aparecer mesmo com UAC aprovado.
+- Sensores de fonte (PSU) e bateria desligados para os sensores
+  completos abrirem mais rápido em qualquer PC; CPU, placa-mãe,
+  GPU, memória, discos e controladores continuam.
+- Overlay funciona em janela e tela cheia sem bordas; tela cheia
+  exclusiva antiga pode esconder o overlay (limite de overlay sem
+  injeção). Sem injeção não é garantia contra anti-cheat — cada
+  jogo tem sua regra. Sem limitador de FPS (painel da NVIDIA ou o
+  do jogo resolve).
+- Controle de fan só nos controles que o motor expõe; placa-mãe
+  depende do mapeamento dele (a B850 AYW ainda não foi
+  confirmada) e notebook pode não expor nenhum. Se o componente
+  de sensores for morto à força, o último percentual pode ficar
+  até reiniciar ou reabrir e clicar em Automático.
+- Windows ARM fora desta versão (x64 apenas). Sem controle de
+  luzes, sem curva de fan por temperatura, sem rede por programa
+  (ETW), sem MCP, sem serviço em
+  segundo plano (histórico só com o programa aberto) e sem
+  telemetria — a única rede é a verificação de atualização no
+  GitHub, desligável em Configurações.
+
+## Arquivos
+
+- `LastroRust.exe` — portátil (embute o componente elevado, o
+  PresentMon oficial e o instalador oficial do PawnIO; extrai com
+  hash conferido para `%LOCALAPPDATA%\LastroRust\sensores\0.4.0\`
+  só ao ativar sensores ou overlay).
+- `LastroRust-Instalador.exe` — instalador completo sem admin:
+  `%LOCALAPPDATA%\Programs\LastroRust`, atalhos, entrada em
+  "Aplicativos instalados" e desinstalador que mantém os dados
+  (apagar é opção) e não remove o PawnIO.
+- Dados e log em `%LOCALAPPDATA%\LastroRust\` (`log.txt` desde a
+  primeira instrução; erro vira mensagem visível + log, nunca
+  fechamento silencioso).
+
+Requer o Microsoft Edge WebView2 Runtime (já vem no Windows 11;
+no Windows 10 pode precisar instalar o runtime da Microsoft).
+Executáveis sem assinatura Authenticode: o SmartScreen pode avisar
+na primeira abertura ("Mais informações" → "Executar assim mesmo").
+
+## Compilar
+
+No Linux, com `cargo-xwin`, `llvm-rc` e (para o sidecar) o .NET
+SDK 8 em `~/workspace/.dotnet` ou no PATH:
+
+```sh
+./compilar-linux-cross.sh
+```
+
+Ele recompila o sidecar C# se o SDK estiver presente
+(`sensores/compilar-sidecar.sh`, restore do NuGet oficial — rede
+só na compilação), roda os testes da lógica pura
+(`cargo test --lib`), compila o programa e depois o instalador
+(que embute o programa com SHA-256 conferido). Sem o SDK, usa o
+`sensores/dist/` já compilado e conferido por hash. Build
+universal `x86-64-v2` + CRT estático (`.cargo/config.toml`):
+roda em qualquer PC Windows 64 bits moderno.
+
+## Estrutura
+
+- `src/lib.rs` — lógica pura testável: configurações, histórico
+  (poda/agregação/CSV), energia/custo, alertas, formatação pt-BR.
+- `src/coleta.rs` — coleta sem admin atrás de `cfg(windows)`:
+  GetSystemTimes, GlobalMemoryStatusEx, NVML dinâmica,
+  GetIfTable2, Toolhelp/GetProcessTimes, registro somente leitura.
+- `src/sensores.rs` — componente elevado: validação do quadro
+  JSON (inclui controles de fan) e dos lotes de quadros, seleção
+  de temperatura/potência/clock da CPU, piso/failsafe/casamento
+  de RPM dos fans como lógica pura, estados, prazos da 0.2.1; no
+  Windows, extração
+  com hash, pipe local com token + ACL, UAC, PawnIO oficial,
+  filtro do jogo em primeiro plano e captura de sessão.
+- `src/overlay.rs` — lógica pura do overlay: parser CSV do
+  PresentMon 2.6.1 (--v2_metrics), estatísticas de frametime
+  (FPS, 1%/0,1% low), janela móvel, filtro de processo, captura
+  + CSV pt-BR e configurações.
+- `src/overlay_janela.rs` — janela nativa Win32 do overlay
+  (transparente, click-through, DPI, atalhos globais).
+- `src/sensores_hashes.rs` — SHA-256 de cada arquivo embutido do
+  componente (gerado pelo script do sidecar).
+- `src/main.rs` + `src/ui.rs` — janela e interface embutida pt-BR.
+- `sensores/` — sidecar C# próprio (`Program.cs`, net472;
+  sensores, controle de fans com failsafe/restauração e gerência
+  do PresentMon) + `dist/` compilado.
+  `terceiros/` — instalador oficial do PawnIO, pacote NuGet da
+  LibreHardwareMonitorLib e PresentMon oficial 2.6.1, como
+  baixados.
+- `crates/instalador/` — instalador/desinstalador.
+
+## Publicar uma release (atualização automática)
+
+A atualização automática lê `releases/latest` de
+`github.com/joseleandro200500-png/LastroRust`. Cada release precisa
+da tag `vX.Y.Z` e dos quatro assets:
+`LastroRust-Instalador.exe`, `LastroRust-Instalador.exe.sha256`,
+`LastroRust.exe` e `LastroRust.exe.sha256` (os `.sha256` no formato
+`<hash>  <nome>`, gerados junto do build). O script
+`publicar-release.ps1` (na raiz do código-fonte) gera os `.sha256`
+dos executáveis ao lado dele e imprime os comandos `gh` da
+publicação — publicar continua sendo decisão manual, o script não
+sobe nada sozinho sem o parâmetro `-Publicar`.

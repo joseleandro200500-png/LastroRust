@@ -1,0 +1,21 @@
+[package]
+name = "lastro-rust-instalador"
+version = "0.5.0"
+edition = "2021"
+description = "Instalador do Lastro Rust para Windows (sem admin)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "LastroRust-Instalador"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.58", default-features = false }
+
+[build-dependencies]
+embed-resource = "3"
+sha2 = "0.10"

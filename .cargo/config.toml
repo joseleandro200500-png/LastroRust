@@ -1,0 +1,6 @@
+# Build universal: roda no PC de casa e no da empresa.
+# crt-static = nao depende de DLL do runtime do Visual C++.
+# x86-64-v2 = instrucoes basicas de qualquer CPU 64 bits moderna
+# (nunca znver4/native, que so rodaria no Ryzen 7600 do Leandro).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64-v2"]

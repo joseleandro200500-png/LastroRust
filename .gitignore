@@ -1,0 +1,7 @@
+/target/
+/LastroRust.exe
+/LastroRust-Instalador.exe
+sensores/bin/
+sensores/obj/
+*.pdb
+*.old

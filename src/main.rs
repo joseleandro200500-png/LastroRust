@@ -1,0 +1,1311 @@
+//! Lastro Rust 0.5.0 — Edição Leandro: janela em Rust (tao +
+//! wry/WebView2, mesma stack dos outros programas do Leandro).
+//! Recriação original inspirada no Lastro de murilaiooo
+//! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
+//! original. Coleta em thread de fundo a cada 1 s; a janela só
+//! recebe o estado pronto por IPC, sem travar. Sensores completos
+//! (opcional, clique + UAC) vivem em `sensores`: sidecar C#
+//! próprio + LibreHardwareMonitorLib (MPL-2.0) + PawnIO oficial.
+//! Leitura é o padrão; escrita só na página Fans (0.4.0), no
+//! clique, com restauração ao automático ao fechar. Atualização
+//! automática (0.5.0, `atualizacao`): única rede do programa,
+//! consulta ao GitHub desligável, baixa + SHA-256 em segundo
+//! plano e só aplica no clique dele. O overlay
+//! tipo RivaTuner usa o PresentMon
+//! oficial da Intel (MIT) no mesmo componente, sem injeção no
+//! jogo e sem limitador de FPS; a janela dele é Win32 nativa
+//! (`overlay_janela`), transparente e click-through.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!(
+        "Lastro Rust {} é um programa para Windows 11. \
+         No Linux só a lógica pura roda (cargo test --lib).",
+        lastro_rust::VERSAO
+    );
+}
+
+#[cfg(windows)]
+mod overlay_janela;
+#[cfg(windows)]
+mod ui;
+
+#[cfg(windows)]
+use lastro_rust as core;
+#[cfg(windows)]
+use core::coleta::{self, Coletor};
+#[cfg(windows)]
+use serde_json::{json, Value};
+#[cfg(windows)]
+use std::collections::HashSet;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{Window, WindowBuilder},
+};
+#[cfg(windows)]
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+enum Evento {
+    Pagina(String),
+    Estado(String),
+    Estatico(String),
+    Instalados(String),
+    Historico(String),
+    Aviso { texto: String, erro: bool },
+    /// Atualização aplicada e versão nova lançada: fechar esta
+    /// cópia (a nova espera o PID sair para abrir a janela).
+    FecharParaAtualizar,
+}
+
+/// Estado dividido entre a janela e a thread de coleta.
+#[cfg(windows)]
+struct Compartilhado {
+    config: core::Config,
+    historico: Vec<core::Amostra>,
+    sessao_kwh: f64,
+    historico_kwh: f64,
+    alertas_ativos: HashSet<String>,
+}
+
+#[cfg(windows)]
+struct App {
+    gerenciador_sensores: Arc<core::sensores::Gerenciador>,
+    overlay_janela: Arc<overlay_janela::OverlayJanela>,
+    janela: Window,
+    _contexto: WebContext,
+    pagina: WebView,
+    proxy: EventLoopProxy<Evento>,
+    compartilhado: Arc<Mutex<Compartilhado>>,
+    atualizacao: core::atualizacao::EstadoCompartilhado,
+    verificar_agora: Arc<std::sync::atomic::AtomicBool>,
+    recado_atualizacao: Option<String>,
+    ultimo_estado: Option<String>,
+    ultimo_estatico: Option<String>,
+    ultimos_instalados: Option<String>,
+}
+
+#[cfg(windows)]
+fn lancar_thread(nome: &str, trabalho: impl FnOnce() + Send + 'static) {
+    let resultado = std::thread::Builder::new()
+        .name(nome.to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(trabalho);
+    if let Err(erro) = resultado {
+        core::log(&format!("falha ao criar thread {nome}: {erro}"));
+    }
+}
+
+#[cfg(windows)]
+impl App {
+    fn chamar_pagina(&self, funcao: &str, json: &str) {
+        let _ = self
+            .pagina
+            .evaluate_script(&format!("window.{funcao} && window.{funcao}({json})"));
+    }
+
+    fn aviso(&self, texto: String, erro: bool) {
+        let json = json!({"texto": texto, "erro": erro}).to_string();
+        self.chamar_pagina("__aviso", &json);
+    }
+
+    fn ajustar_tamanho(&self) {
+        let tamanho = self.janela.inner_size();
+        let _ = self.pagina.set_bounds(Rect {
+            position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+            size: tao::dpi::PhysicalSize::new(tamanho.width, tamanho.height).into(),
+        });
+    }
+
+    /// Muda a parte de fans da configuração e salva na hora
+    /// (dados.json), como o resto das configurações.
+    fn atualizar_config_fans(
+        &self,
+        mutacao: impl FnOnce(&mut core::FansConfig),
+    ) {
+        let resultado = {
+            let mut comp = match self.compartilhado.lock() {
+                Ok(comp) => comp,
+                Err(envenenado) => envenenado.into_inner(),
+            };
+            mutacao(&mut comp.config.fans);
+            comp.config = comp.config.clone().validada();
+            comp.config.salvar_em(&core::caminho_config())
+        };
+        if let Err(erro) = resultado {
+            core::log(&format!(
+                "salvar configurações de fans falhou: {erro}"
+            ));
+            self.aviso(
+                format!("Não consegui salvar os fans: {erro}"),
+                true,
+            );
+        }
+    }
+
+    fn tratar_pagina(&mut self, mensagem: &str) {
+        let pedido: Value = match serde_json::from_str(mensagem) {
+            Ok(valor) => valor,
+            Err(erro) => {
+                core::log(&format!("mensagem inválida da página: {erro}"));
+                return;
+            }
+        };
+        let comando = pedido["cmd"].as_str().unwrap_or("");
+        match comando {
+            "pronto" => {
+                if let Some(estado) = self.ultimo_estado.clone() {
+                    self.chamar_pagina("__estado", &estado);
+                }
+                if let Some(estatico) = self.ultimo_estatico.clone() {
+                    self.chamar_pagina("__estatico", &estatico);
+                }
+                if let Some(instalados) = self.ultimos_instalados.clone() {
+                    self.chamar_pagina("__instalados", &instalados);
+                }
+                if let Some(recado) = self.recado_atualizacao.take() {
+                    let erro = recado.contains("não deu certo");
+                    self.aviso(recado, erro);
+                }
+            }
+            "salvar-config" => {
+                let (overlay_atual, fans_atual, automatica_atual) = self
+                    .compartilhado
+                    .lock()
+                    .map(|comp| {
+                        (
+                            comp.config.overlay.clone(),
+                            comp.config.fans.clone(),
+                            comp.config.atualizacao_automatica,
+                        )
+                    })
+                    .unwrap_or_default();
+                let nova = core::Config {
+                    preco_kwh: pedido["preco_kwh"].as_f64().unwrap_or(f64::NAN),
+                    alerta_gpu_c: pedido["alerta_gpu_c"].as_f64().unwrap_or(f64::NAN),
+                    alerta_cpu_c: pedido["alerta_cpu_c"].as_f64().unwrap_or(f64::NAN),
+                    alerta_disco_pct: pedido["alerta_disco_pct"]
+                        .as_f64()
+                        .unwrap_or(f64::NAN),
+                    overlay: overlay_atual,
+                    fans: fans_atual,
+                    atualizacao_automatica: pedido["atualizacao_automatica"]
+                        .as_bool()
+                        .unwrap_or(automatica_atual),
+                }
+                .validada();
+                match nova.salvar_em(&core::caminho_config()) {
+                    Ok(()) => {
+                        core::log(&format!(
+                            "configurações salvas (kWh R$ {}, GPU {} °C, disco {}%)",
+                            nova.preco_kwh, nova.alerta_gpu_c, nova.alerta_disco_pct
+                        ));
+                        if let Ok(mut comp) = self.compartilhado.lock() {
+                            comp.config = nova;
+                        }
+                        self.aviso("Configurações salvas.".into(), false);
+                    }
+                    Err(erro) => {
+                        core::log(&format!("salvar configurações falhou: {erro}"));
+                        self.aviso(format!("Não consegui salvar: {erro}"), true);
+                    }
+                }
+            }
+            "iniciar-windows" => {
+                let ligado = pedido["ligado"].as_bool().unwrap_or(false);
+                match coleta::definir_iniciar_windows(ligado) {
+                    Ok(()) => {
+                        core::log(&format!("iniciar com o Windows: {ligado}"));
+                        self.aviso(
+                            if ligado {
+                                "Pronto: o Lastro Rust abre junto com o Windows."
+                            } else {
+                                "Pronto: não abre mais junto com o Windows."
+                            }
+                            .into(),
+                            false,
+                        );
+                    }
+                    Err(erro) => {
+                        core::log(&format!("iniciar com o Windows falhou: {erro}"));
+                        self.aviso(erro, true);
+                    }
+                }
+            }
+            "apagar-historico" => {
+                let resultado = core::regravar_historico(&core::caminho_historico(), &[]);
+                match resultado {
+                    Ok(()) => {
+                        if let Ok(mut comp) = self.compartilhado.lock() {
+                            comp.historico.clear();
+                            comp.historico_kwh = 0.0;
+                        }
+                        core::log("histórico apagado a pedido dele");
+                        self.aviso("Histórico apagado. As configurações ficaram.".into(), false);
+                    }
+                    Err(erro) => self.aviso(format!("Não consegui apagar: {erro}"), true),
+                }
+            }
+            "exportar-csv" => {
+                let compartilhado = self.compartilhado.clone();
+                let proxy = self.proxy.clone();
+                lancar_thread("exportar-csv", move || {
+                    let amostras = compartilhado
+                        .lock()
+                        .map(|comp| comp.historico.clone())
+                        .unwrap_or_default();
+                    let downloads = std::env::var("USERPROFILE")
+                        .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+                        .unwrap_or_else(|_| core::pasta_dados());
+                    let nome = format!(
+                        "lastro-rust-historico-{}.csv",
+                        core::carimbo_arquivo(core::agora_unix())
+                    );
+                    let caminho = downloads.join(&nome);
+                    let csv = core::csv_historico(&amostras);
+                    // BOM para o Excel abrir os acentos certos.
+                    let conteudo = format!("\u{feff}{csv}");
+                    let (texto, erro) = match std::fs::write(&caminho, conteudo) {
+                        Ok(()) => {
+                            core::log(&format!(
+                                "CSV exportado: {} ({} amostras)",
+                                caminho.display(),
+                                amostras.len()
+                            ));
+                            (
+                                format!(
+                                    "CSV exportado com {} amostras:\n{}",
+                                    amostras.len(),
+                                    caminho.display()
+                                ),
+                                false,
+                            )
+                        }
+                        Err(e) => (format!("Não consegui exportar o CSV: {e}"), true),
+                    };
+                    let _ = proxy.send_event(Evento::Aviso { texto, erro });
+                });
+            }
+            "historico" => {
+                let periodo = pedido["periodo"].as_u64().unwrap_or(86400).clamp(60, 604800);
+                let compartilhado = self.compartilhado.clone();
+                let proxy = self.proxy.clone();
+                lancar_thread("historico", move || {
+                    let agora = core::agora_unix();
+                    let inicio = agora.saturating_sub(periodo);
+                    let (amostras, preco) = compartilhado
+                        .lock()
+                        .map(|comp| (comp.historico.clone(), comp.config.preco_kwh))
+                        .unwrap_or_default();
+                    let do_periodo: Vec<core::Amostra> = amostras
+                        .iter()
+                        .filter(|a| a.t >= inicio && a.t <= agora)
+                        .cloned()
+                        .collect();
+                    let pontos = core::agregar(&do_periodo, inicio, agora, 160);
+                    let pegar = |f: &dyn Fn(&core::Amostra) -> Option<f64>| {
+                        let valores: Vec<Option<f64>> =
+                            do_periodo.iter().map(|a| f(a)).collect();
+                        core::estatisticas(&valores)
+                            .map(|(min, media, max)| json!([min, media, max]))
+                            .unwrap_or(Value::Null)
+                    };
+                    let kwh = core::integrar_kwh_amostras(&do_periodo);
+                    let resposta = json!({
+                        "amostras": do_periodo.len(),
+                        "pontos": pontos,
+                        "kwh": kwh,
+                        "custo": core::custo_reais(kwh, preco),
+                        "stats": {
+                            "cpu": pegar(&|a| a.cpu),
+                            "cpu_temp": pegar(&|a| a.cpu_temp),
+                            "ram": pegar(&|a| a.ram),
+                            "gpu_temp": pegar(&|a| a.gpu_temp),
+                            "gpu_w": pegar(&|a| a.gpu_w),
+                            "rede_down": pegar(&|a| a.rede_down),
+                            "rede_up": pegar(&|a| a.rede_up),
+                        },
+                    });
+                    let _ = proxy.send_event(Evento::Historico(resposta.to_string()));
+                });
+            }
+            "atualizar-instalados" => {
+                let proxy = self.proxy.clone();
+                lancar_thread("instalados", move || {
+                    let lista = coleta::instalados();
+                    core::log(&format!("programas instalados relidos: {}", lista.len()));
+                    if let Ok(json) = serde_json::to_string(&lista) {
+                        let _ = proxy.send_event(Evento::Instalados(json));
+                    }
+                });
+            }
+            "abrir-pasta-dados" => {
+                let pasta = core::pasta_dados();
+                let _ = std::fs::create_dir_all(&pasta);
+                if let Err(erro) =
+                    std::process::Command::new("explorer.exe").arg(&pasta).spawn()
+                {
+                    self.aviso(format!("Não consegui abrir a pasta: {erro}"), true);
+                }
+            }
+            "ativar-sensores" => {
+                core::log("clique: ativar sensores completos");
+                self.gerenciador_sensores.ativar();
+            }
+            "desativar-sensores" => {
+                core::log("clique: desativar sensores completos");
+                self.gerenciador_sensores.desativar();
+            }
+            "fan-aplicar" => {
+                let id = pedido["id"].as_str().unwrap_or("").to_string();
+                let percentual = pedido["percentual"].as_f64().unwrap_or(f64::NAN);
+                let permitir = pedido["permitir_abaixo_do_piso"]
+                    .as_bool()
+                    .unwrap_or(false);
+                match core::sensores::validar_percentual_fan(percentual, permitir) {
+                    Ok(percentual) => {
+                        core::log(&format!(
+                            "clique: fan {id} em {percentual:.0}% (manual)"
+                        ));
+                        self.gerenciador_sensores.fan(
+                            id.clone(),
+                            percentual,
+                            permitir,
+                        );
+                        // Lembra o escolhido (guardar não é aplicar
+                        // sozinho depois: reaplicar é clique ou a
+                        // opção desligada por padrão).
+                        self.atualizar_config_fans(|fans| {
+                            fans.salvos.insert(id, percentual);
+                            fans.permitir_abaixo_do_piso = permitir;
+                        });
+                    }
+                    Err(erro) => self.aviso(erro, true),
+                }
+            }
+            "fan-auto" => {
+                let id = pedido["id"].as_str().unwrap_or("").to_string();
+                core::log(&format!("clique: fan {id} de volta ao automático"));
+                self.gerenciador_sensores.fan_auto(id.clone());
+                self.atualizar_config_fans(|fans| {
+                    fans.salvos.remove(&id);
+                });
+            }
+            "fan-auto-todos" => {
+                core::log("clique: todos os fans de volta ao automático");
+                self.gerenciador_sensores.fan_auto_todos();
+                self.atualizar_config_fans(|fans| {
+                    fans.salvos.clear();
+                });
+            }
+            "fan-reaplicar-salvos" => {
+                let permitir = pedido["permitir_abaixo_do_piso"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let salvos = self
+                    .compartilhado
+                    .lock()
+                    .map(|comp| comp.config.fans.salvos.clone())
+                    .unwrap_or_default();
+                if salvos.is_empty() {
+                    self.aviso(
+                        "Nenhum percentual de fan salvo ainda. Aplique                          um fan na página Fans e ele fica lembrado aqui."
+                            .into(),
+                        false,
+                    );
+                } else {
+                    let mut aplicados = 0usize;
+                    let mut pulados = 0usize;
+                    for (id, percentual) in &salvos {
+                        match core::sensores::validar_percentual_fan(
+                            *percentual,
+                            permitir,
+                        ) {
+                            Ok(percentual) => {
+                                self.gerenciador_sensores.fan(
+                                    id.clone(),
+                                    percentual,
+                                    permitir,
+                                );
+                                aplicados += 1;
+                            }
+                            Err(_) => pulados += 1,
+                        }
+                    }
+                    core::log(&format!(
+                        "clique: reaplicar fans salvos ({aplicados} \
+                         aplicados, {pulados} pulados pelo piso)"
+                    ));
+                    self.atualizar_config_fans(|fans| {
+                        fans.permitir_abaixo_do_piso = permitir;
+                    });
+                    if pulados > 0 {
+                        self.aviso(
+                            format!(
+                                "{aplicados} fan(s) reaplicado(s); \
+                                 {pulados} abaixo de 20% pulado(s) — \
+                                 marque \"permitir abaixo de 20%\" \
+                                 para reaplicar esses também."
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
+            "fan-config" => {
+                let reaplicar = pedido["reaplicar_ao_ativar"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let permitir = pedido["permitir_abaixo_do_piso"]
+                    .as_bool()
+                    .unwrap_or(false);
+                core::log(&format!(
+                    "fans: reaplicar ao ativar={reaplicar}, permitir \
+                     abaixo do piso={permitir}"
+                ));
+                self.atualizar_config_fans(|fans| {
+                    fans.reaplicar_ao_ativar = reaplicar;
+                    fans.permitir_abaixo_do_piso = permitir;
+                });
+            }
+            "instalar-pawnio" => {
+                core::log("clique: instalar PawnIO oficial");
+                self.gerenciador_sensores.instalar_pawnio();
+            }
+            "ativar-overlay" => {
+                core::log("clique: ativar overlay");
+                self.gerenciador_sensores.definir_overlay(true);
+            }
+            "desativar-overlay" => {
+                core::log("clique: desativar overlay");
+                self.gerenciador_sensores.definir_overlay(false);
+            }
+            "salvar-overlay" => {
+                let overlay: core::overlay::ConfigOverlay =
+                    serde_json::from_value::<core::overlay::ConfigOverlay>(
+                        pedido["overlay"].clone(),
+                    )
+                        .unwrap_or_default()
+                        .validada();
+                let resultado = {
+                    let mut comp = match self.compartilhado.lock() {
+                        Ok(comp) => comp,
+                        Err(envenenado) => envenenado.into_inner(),
+                    };
+                    comp.config.overlay = overlay.clone();
+                    comp.config.salvar_em(&core::caminho_config())
+                };
+                match resultado {
+                    Ok(()) => {
+                        core::log(&format!(
+                            "overlay: configurações salvas (canto {},                              tamanho {}, opacidade {}, atalho {},                              captura {}, só jogo {})",
+                            overlay.canto,
+                            overlay.tamanho,
+                            overlay.opacidade,
+                            overlay.atalho,
+                            overlay.atalho_captura,
+                            overlay.so_jogo
+                        ));
+                        if let Ok(mut atual) =
+                            self.overlay_janela.config.lock()
+                        {
+                            *atual = overlay.clone();
+                        }
+                        self.gerenciador_sensores.config_overlay(overlay);
+                    }
+                    Err(erro) => {
+                        core::log(&format!(
+                            "salvar configurações do overlay falhou: {erro}"
+                        ));
+                        self.aviso(
+                            format!("Não consegui salvar o overlay: {erro}"),
+                            true,
+                        );
+                    }
+                }
+            }
+            "iniciar-captura" => {
+                core::log("clique: iniciar captura de quadros");
+                self.gerenciador_sensores.iniciar_captura();
+            }
+            "parar-captura" => {
+                core::log("clique: parar captura de quadros");
+                self.gerenciador_sensores.parar_captura();
+            }
+            "exportar-captura-csv" => {
+                let captura = self
+                    .gerenciador_sensores
+                    .estado
+                    .lock()
+                    .ok()
+                    .and_then(|comp| comp.captura.clone());
+                match captura {
+                    Some(captura) if !captura.quadros.is_empty() => {
+                        let proxy = self.proxy.clone();
+                        lancar_thread("exportar-captura", move || {
+                            let downloads = std::env::var("USERPROFILE")
+                                .map(|p| {
+                                    std::path::PathBuf::from(p)
+                                        .join("Downloads")
+                                })
+                                .unwrap_or_else(|_| core::pasta_dados());
+                            let nome = format!(
+                                "lastro-rust-captura-{}.csv",
+                                core::carimbo_arquivo(core::agora_unix())
+                            );
+                            let caminho = downloads.join(&nome);
+                            let conteudo =
+                                format!("\u{feff}{}", captura.csv());
+                            let (texto, erro) =
+                                match std::fs::write(&caminho, conteudo) {
+                                    Ok(()) => {
+                                        core::log(&format!(
+                                            "CSV da captura exportado: {}                                              ({} quadros)",
+                                            caminho.display(),
+                                            captura.quadros.len()
+                                        ));
+                                        (
+                                            format!(
+                                                "CSV da captura exportado \
+                                                 com {} quadros:\n{}",
+                                                captura.quadros.len(),
+                                                caminho.display()
+                                            ),
+                                            false,
+                                        )
+                                    }
+                                    Err(e) => (
+                                        format!(
+                                            "Não consegui exportar a \
+                                             captura: {e}"
+                                        ),
+                                        true,
+                                    ),
+                                };
+                            let _ = proxy
+                                .send_event(Evento::Aviso { texto, erro });
+                        });
+                    }
+                    _ => {
+                        self.aviso(
+                            "Ainda não há captura para exportar. Inicie                              uma captura com o jogo em primeiro plano,                              pare e depois exporte."
+                                .into(),
+                            true,
+                        );
+                    }
+                }
+            }
+            "verificar-atualizacao" => {
+                core::log("clique: verificar atualização agora");
+                self.verificar_agora
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            "adiar-atualizacao" => {
+                core::log("clique: adiar atualização pronta (banner escondido)");
+                if let Ok(mut comp) = self.atualizacao.lock() {
+                    comp.adiada = true;
+                }
+            }
+            "aplicar-atualizacao" => {
+                core::log("clique: reiniciar para atualizar");
+                let estado = self.atualizacao.clone();
+                let gerenciador = self.gerenciador_sensores.clone();
+                let proxy = self.proxy.clone();
+                lancar_thread("aplicar-atualizacao", move || {
+                    // Fans ao automático + componente encerrado
+                    // ANTES de trocar o exe (fechamento limpo da
+                    // 0.4.0); nunca fechar forçado.
+                    gerenciador.encerrar();
+                    match core::atualizacao::aplicar(&estado) {
+                        Ok(mensagem) => {
+                            core::log(&format!("atualização: {mensagem}"));
+                            let _ = proxy.send_event(Evento::Aviso {
+                                texto: mensagem,
+                                erro: false,
+                            });
+                            let _ = proxy
+                                .send_event(Evento::FecharParaAtualizar);
+                        }
+                        Err(erro) => {
+                            core::log(&format!(
+                                "atualização: aplicar falhou: {erro}"
+                            ));
+                            let _ = proxy.send_event(Evento::Aviso {
+                                texto: format!(
+                                    "Não consegui atualizar: {erro}"
+                                ),
+                                erro: true,
+                            });
+                        }
+                    }
+                });
+            }
+            "abrir-credito" => {
+                // Endereços externos só no clique dele.
+                abrir_endereco("https://github.com/murilaiooo/lastro");
+            }
+            "abrir-credito-lhm" => {
+                abrir_endereco("https://github.com/LibreHardwareMonitor/LibreHardwareMonitor");
+            }
+            "abrir-credito-pawnio" => {
+                abrir_endereco("https://pawnio.eu/");
+            }
+            "abrir-credito-presentmon" => {
+                abrir_endereco("https://github.com/GameTechDev/PresentMon");
+            }
+            outro => {
+                core::log(&format!("comando desconhecido da página: {outro}"));
+            }
+        }
+    }
+
+    fn tratar_evento(&mut self, evento: Evento) {
+        match evento {
+            Evento::Pagina(mensagem) => self.tratar_pagina(&mensagem),
+            Evento::Estado(json) => {
+                self.chamar_pagina("__estado", &json);
+                self.ultimo_estado = Some(json);
+            }
+            Evento::Estatico(json) => {
+                self.chamar_pagina("__estatico", &json);
+                self.ultimo_estatico = Some(json);
+            }
+            Evento::Instalados(json) => {
+                self.chamar_pagina("__instalados", &json);
+                self.ultimos_instalados = Some(json);
+            }
+            Evento::Historico(json) => self.chamar_pagina("__historico", &json),
+            Evento::Aviso { texto, erro } => self.aviso(texto, erro),
+            Evento::FecharParaAtualizar => {
+                core::log("fechando para a versão nova abrir");
+            }
+        }
+    }
+}
+
+/// Thread de atualização (0.5.0): espera a janela subir, verifica
+/// ao abrir e a cada 6 h se a opção estiver ligada; o botão
+/// "Verificar agora" acorda a thread na hora, mesmo com a opção
+/// desligada. Sem rede/repo, só log — nenhum popup.
+#[cfg(windows)]
+fn thread_atualizacao(
+    estado: core::atualizacao::EstadoCompartilhado,
+    compartilhado: Arc<Mutex<Compartilhado>>,
+    verificar_agora: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let dormir_acordavel = |segundos: u64| {
+        for _ in 0..segundos {
+            if verificar_agora.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    };
+    dormir_acordavel(core::atualizacao::ATRASO_INICIAL_SEG);
+    loop {
+        let manual = verificar_agora.swap(false, Ordering::Relaxed);
+        let automatica = compartilhado
+            .lock()
+            .map(|comp| comp.config.atualizacao_automatica)
+            .unwrap_or(true);
+        if manual || automatica {
+            let estado_clone = estado.clone();
+            let _ = core::executar_protegido("verificação de atualização", move || {
+                core::atualizacao::verificar(&estado_clone);
+            });
+        } else {
+            core::log(
+                "atualização: verificação automática desligada em Configurações",
+            );
+        }
+        dormir_acordavel(core::atualizacao::INTERVALO_VERIFICACAO_SEG);
+    }
+}
+
+/// Thread de coleta: 1 leitura por segundo, amostra de histórico a
+/// cada 5 s, energia da sessão integrada e alertas com log só na
+/// transição (não repete a cada segundo).
+#[cfg(windows)]
+fn thread_coleta(
+    proxy: EventLoopProxy<Evento>,
+    compartilhado: Arc<Mutex<Compartilhado>>,
+    atualizacao: core::atualizacao::EstadoCompartilhado,
+    estado_sensores: Arc<Mutex<core::sensores::EstadoCompartilhado>>,
+    overlay_janela: Arc<overlay_janela::OverlayJanela>,
+    gerenciador: Arc<core::sensores::Gerenciador>,
+) {
+    let proxy_erro = proxy.clone();
+    let resultado = core::executar_protegido("coleta de sensores", move || {
+        // Peças e instalados primeiro (não mudam a cada segundo).
+        let estatico = coleta::estatico();
+        core::log(&format!(
+            "peças: CPU={:?} núcleos={:?} threads={:?} placa={:?}",
+            estatico.cpu_nome, estatico.cpu_nucleos, estatico.cpu_threads,
+            estatico.placa_mae
+        ));
+        if let Ok(json) = serde_json::to_string(&estatico) {
+            let _ = proxy.send_event(Evento::Estatico(json));
+        }
+        let proxy_instalados = proxy.clone();
+        lancar_thread("instalados-inicial", move || {
+            let lista = coleta::instalados();
+            core::log(&format!("programas instalados: {}", lista.len()));
+            if let Ok(json) = serde_json::to_string(&lista) {
+                let _ = proxy_instalados.send_event(Evento::Instalados(json));
+            }
+        });
+
+        let mut coletor = Coletor::novo();
+        let mut tick: u64 = 0;
+        let mut ultimo_instante = std::time::Instant::now();
+        let mut ultima_amostra: u64 = 0;
+        let mut sensores_ativos_antes = false;
+        loop {
+            let inicio_tick = std::time::Instant::now();
+            let mut leitura = coletor.coletar();
+            let dt = inicio_tick.duration_since(ultimo_instante).as_secs_f64();
+            ultimo_instante = inicio_tick;
+            tick += 1;
+
+            // Processos a cada 2 s (payload menor, tela igual).
+            let processos_atualizados = tick % 2 == 1;
+            if !processos_atualizados {
+                leitura.processos.clear();
+            }
+
+            let agora = core::agora_unix();
+            let sensores = estado_sensores
+                .lock()
+                .map(|comp| comp.clone())
+                .unwrap_or_default();
+            // Fans salvos reaplicados ao ativar: só na transição
+            // para ativo e só se ele ligou a opção (desligada por
+            // padrão). Abaixo do piso só com a marca explícita
+            // guardada; o resto é pulado com log, sem surpresa.
+            let sensores_ativos_agora = sensores.estado
+                == core::sensores::EstadoSensores::Ativo;
+            if sensores_ativos_agora && !sensores_ativos_antes {
+                let fans = compartilhado
+                    .lock()
+                    .map(|comp| comp.config.fans.clone())
+                    .unwrap_or_default();
+                if fans.reaplicar_ao_ativar && !fans.salvos.is_empty() {
+                    let mut aplicados = 0usize;
+                    let mut pulados = 0usize;
+                    for (id, percentual) in &fans.salvos {
+                        match core::sensores::validar_percentual_fan(
+                            *percentual,
+                            fans.permitir_abaixo_do_piso,
+                        ) {
+                            Ok(percentual) => {
+                                gerenciador.fan(
+                                    id.clone(),
+                                    percentual,
+                                    fans.permitir_abaixo_do_piso,
+                                );
+                                aplicados += 1;
+                            }
+                            Err(_) => pulados += 1,
+                        }
+                    }
+                    core::log(&format!(
+                        "fans salvos reaplicados ao ativar sensores \
+                         ({aplicados} aplicados, {pulados} pulados \
+                         pelo piso de segurança)"
+                    ));
+                }
+            }
+            sensores_ativos_antes = sensores_ativos_agora;
+            // Atalho global de captura (janela do overlay).
+            if overlay_janela
+                .pedido_captura
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                core::log("atalho: alternar captura de quadros");
+                gerenciador.alternar_captura();
+            }
+            // Hardware que a janela do overlay desenha (modo normal
+            // + sensores completos quando ativos; ausência continua
+            // ausência, nunca zero inventado).
+            if let Ok(mut hardware) = overlay_janela.hardware.lock() {
+                *hardware = overlay_janela::HardwareOverlay {
+                    cpu_pct: leitura.cpu_pct,
+                    cpu_temp: sensores.cpu_temp,
+                    cpu_clock_mhz: sensores.cpu_clock_mhz,
+                    gpu_uso_pct: leitura.gpu.uso_pct,
+                    gpu_temp_c: leitura.gpu.temp_c,
+                    gpu_watts: leitura.gpu.watts,
+                    gpu_clock_mhz: leitura.gpu.clock_grafico_mhz,
+                    ram_pct: leitura.ram_pct,
+                    ram_usada: leitura.ram_usada,
+                    ram_total: leitura.ram_total,
+                    vram_usada: leitura.gpu.vram_usada,
+                    vram_total: leitura.gpu.vram_total,
+                    sensores_ativos: sensores.estado
+                        == core::sensores::EstadoSensores::Ativo,
+                };
+            }
+            let estado_json = {
+                let mut comp = match compartilhado.lock() {
+                    Ok(comp) => comp,
+                    Err(envenenado) => envenenado.into_inner(),
+                };
+                comp.sessao_kwh =
+                    core::integrar_passo_kwh(comp.sessao_kwh, leitura.gpu.watts, dt);
+
+                if agora >= ultima_amostra + core::INTERVALO_AMOSTRA_SEG {
+                    ultima_amostra = agora;
+                    let amostra = core::Amostra {
+                        t: agora,
+                        cpu: leitura.cpu_pct,
+                        cpu_temp: sensores.cpu_temp,
+                        ram: leitura.ram_pct,
+                        gpu_temp: leitura.gpu.temp_c,
+                        gpu_uso: leitura.gpu.uso_pct,
+                        gpu_w: leitura.gpu.watts,
+                        rede_down: leitura.rede_down_bps,
+                        rede_up: leitura.rede_up_bps,
+                    };
+                    if let Err(erro) =
+                        core::anexar_amostra(&core::caminho_historico(), &amostra)
+                    {
+                        core::log(&format!("gravar amostra falhou: {erro}"));
+                    }
+                    comp.historico.push(amostra);
+                    // Poda em memória de vez em quando (a do arquivo
+                    // é na abertura).
+                    if comp.historico.len() % 720 == 0 {
+                        let antes = comp.historico.len();
+                        let historico = std::mem::take(&mut comp.historico);
+                        comp.historico =
+                            core::podar(historico, agora, core::RETENCAO_HISTORICO_SEG);
+                        if comp.historico.len() != antes {
+                            let _ = core::regravar_historico(
+                                &core::caminho_historico(),
+                                &comp.historico,
+                            );
+                        }
+                    }
+                    comp.historico_kwh = core::integrar_kwh_amostras(&comp.historico);
+                }
+
+                let volumes_pct: Vec<(String, f64)> = leitura
+                    .volumes
+                    .iter()
+                    .map(|v| (v.letra.clone(), v.usado_pct()))
+                    .collect();
+                let alertas = core::avaliar_alertas(
+                    leitura.gpu.temp_c,
+                    sensores.cpu_temp,
+                    &volumes_pct,
+                    &comp.config,
+                );
+                let atuais: HashSet<String> = alertas
+                    .iter()
+                    .map(|a| core::chave_alerta(a).to_string())
+                    .collect();
+                for alerta in &alertas {
+                    if !comp.alertas_ativos.contains(core::chave_alerta(alerta)) {
+                        core::log(&format!("ALERTA: {alerta}"));
+                    }
+                }
+                for chave in comp.alertas_ativos.difference(&atuais) {
+                    core::log(&format!("alerta resolvido: {chave}"));
+                }
+                comp.alertas_ativos = atuais;
+
+                let frase = core::frase_estado(
+                    leitura.cpu_pct,
+                    leitura.ram_pct,
+                    leitura.gpu.temp_c,
+                    sensores.cpu_temp,
+                    &alertas,
+                );
+                let atualizacao_json = atualizacao
+                    .lock()
+                    .map(|comp| comp.clone())
+                    .unwrap_or_default();
+                json!({
+                    "atualizacao": atualizacao_json,
+                    "leitura": leitura,
+                    "sensores": sensores,
+                    "frase": frase,
+                    "alertas": alertas,
+                    "processos_atualizados": processos_atualizados,
+                    "config": comp.config,
+                    "sessao_kwh": comp.sessao_kwh,
+                    "sessao_custo": core::custo_reais(comp.sessao_kwh, comp.config.preco_kwh),
+                    "historico_kwh": comp.historico_kwh,
+                    "historico_custo": core::custo_reais(comp.historico_kwh, comp.config.preco_kwh),
+                    "amostras_historico": comp.historico.len(),
+                    "iniciar_windows": coleta::iniciar_windows_ligado(),
+                    "pasta_dados": core::pasta_dados().display().to_string(),
+                    "caminho_log": core::caminho_log().display().to_string(),
+                })
+                .to_string()
+            };
+            if proxy.send_event(Evento::Estado(estado_json)).is_err() {
+                core::log("janela fechou; coleta encerrando");
+                break;
+            }
+            let gasto = inicio_tick.elapsed();
+            if gasto < std::time::Duration::from_secs(1) {
+                std::thread::sleep(std::time::Duration::from_secs(1) - gasto);
+            }
+        }
+    });
+    if let Err(erro) = resultado {
+        let _ = proxy_erro.send_event(Evento::Aviso {
+            texto: format!("A coleta de sensores parou: {erro}"),
+            erro: true,
+        });
+    }
+}
+
+#[cfg(windows)]
+fn abrir_endereco(endereco: &str) {
+    // ShellExecuteW só para o crédito, endereço fixo no código.
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            janela: *mut std::ffi::c_void,
+            operacao: *const u16,
+            arquivo: *const u16,
+            parametros: *const u16,
+            diretorio: *const u16,
+            mostrar: i32,
+        ) -> isize;
+    }
+    let largo = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            largo("open").as_ptr(),
+            largo(endereco).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn caixa_de_erro(titulo: &str, texto: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            janela: *mut std::ffi::c_void,
+            texto: *const u16,
+            titulo: *const u16,
+            tipo: u32,
+        ) -> i32;
+    }
+    let largo = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            largo(texto).as_ptr(),
+            largo(titulo).as_ptr(),
+            0x10, // MB_ICONERROR
+        );
+    }
+}
+
+#[cfg(windows)]
+fn instalar_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mensagem = core::texto_do_panic(info.payload());
+        let local = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "local desconhecido".to_string());
+        core::log(&format!("PANIC: {mensagem} em {local}"));
+        if !core::panic_sendo_tratado() {
+            caixa_de_erro(
+                "Lastro Rust - erro interno",
+                &format!(
+                    "Aconteceu um erro interno e o programa vai fechar.\n\n\
+                     {mensagem}\n({local})\n\nO registro completo está em:\n{}\n\n\
+                     Mande esse log.txt para o Muse olhar.",
+                    core::caminho_log().display()
+                ),
+            );
+        }
+    }));
+}
+
+/// Instância única: duas cópias gravando o mesmo histórico, não.
+#[cfg(windows)]
+fn garantir_instancia_unica() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            seguranca: *const std::ffi::c_void,
+            dono: i32,
+            nome: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let nome: Vec<u16> = "LastroRust-Edicao-Leandro"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, nome.as_ptr()) };
+    let ja_existe = unsafe { GetLastError() } == 183; // ERROR_ALREADY_EXISTS
+    // O handle vaza de propósito: vive até o processo fechar.
+    !ja_existe && !handle.is_null()
+}
+
+#[cfg(windows)]
+fn main() {
+    // Log desde a primeira instrução.
+    core::log(&format!(
+        "Lastro Rust {} iniciado (log em {})",
+        core::VERSAO,
+        core::caminho_log().display()
+    ));
+    instalar_panic_hook();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(executar)) {
+        core::log(&format!(
+            "programa encerrado por erro interno: {}",
+            core::texto_do_panic(&*payload)
+        ));
+    }
+}
+
+/// `--aguardar-pid N`: a cópia nova (lançada pela atualização
+/// portátil) espera a antiga sair antes da checagem de instância
+/// única. Teto de 30 s; se o PID já morreu, segue na hora.
+#[cfg(windows)]
+fn aguardar_pid_anterior() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(posicao) = args.iter().position(|a| a == "--aguardar-pid")
+    else {
+        return;
+    };
+    let Some(pid) = args
+        .get(posicao + 1)
+        .and_then(|texto| texto.parse::<u32>().ok())
+    else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            acesso: u32,
+            herdar: i32,
+            pid: u32,
+        ) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(
+            handle: *mut std::ffi::c_void,
+            timeout_ms: u32,
+        ) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    // SYNCHRONIZE = 0x0010_0000
+    let processo = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+    if processo.is_null() {
+        return;
+    }
+    core::log(&format!(
+        "atualização: aguardando a cópia anterior (pid {pid}) fechar"
+    ));
+    unsafe {
+        WaitForSingleObject(processo, 30_000);
+        CloseHandle(processo);
+    }
+}
+
+#[cfg(windows)]
+fn executar() {
+    aguardar_pid_anterior();
+    if !garantir_instancia_unica() {
+        core::log("já existe um Lastro Rust aberto; esta cópia fecha");
+        caixa_de_erro(
+            "Lastro Rust",
+            "O Lastro Rust já está aberto. Use a janela que já está aberta.",
+        );
+        return;
+    }
+    let dados_dir = core::pasta_dados();
+    let _ = std::fs::create_dir_all(&dados_dir);
+    let perfil_webview = dados_dir.join("PerfilWebView");
+    let _ = std::fs::create_dir_all(&perfil_webview);
+
+    let config = core::Config::carregar_de(&core::caminho_config());
+    // Histórico: carrega, poda o que passou de 7 dias e regrava se
+    // podou alguma coisa.
+    let historico_bruto = core::carregar_historico(&core::caminho_historico());
+    let total_bruto = historico_bruto.len();
+    let historico = core::podar(
+        historico_bruto,
+        core::agora_unix(),
+        core::RETENCAO_HISTORICO_SEG,
+    );
+    if historico.len() != total_bruto {
+        core::log(&format!(
+            "histórico podado na abertura: {total_bruto} -> {} amostras",
+            historico.len()
+        ));
+        if let Err(erro) = core::regravar_historico(&core::caminho_historico(), &historico) {
+            core::log(&format!("regravar histórico podado falhou: {erro}"));
+        }
+    } else {
+        core::log(&format!("histórico carregado: {} amostras", historico.len()));
+    }
+    let historico_kwh = core::integrar_kwh_amostras(&historico);
+    let compartilhado = Arc::new(Mutex::new(Compartilhado {
+        config,
+        historico,
+        sessao_kwh: 0.0,
+        historico_kwh,
+        alertas_ativos: HashSet::new(),
+    }));
+
+    let event_loop = EventLoopBuilder::<Evento>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let icone = tao::window::Icon::from_rgba(
+        include_bytes!("../assets/icone-64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
+    let janela = match WindowBuilder::new()
+        .with_window_icon(icone)
+        .with_title(format!("Lastro Rust {} — Edição Leandro", core::VERSAO))
+        .with_inner_size(LogicalSize::new(1180.0, 860.0))
+        .with_min_inner_size(LogicalSize::new(880.0, 620.0))
+        .build(&event_loop)
+    {
+        Ok(janela) => janela,
+        Err(erro) => {
+            caixa_de_erro(
+                "Lastro Rust",
+                &format!("Não consegui abrir a janela do programa.\n\n{erro}"),
+            );
+            return;
+        }
+    };
+
+    let mut contexto = WebContext::new(Some(perfil_webview));
+    let proxy_pagina = proxy.clone();
+    let html = ui::HTML.replace("__VERSAO__", core::VERSAO);
+    let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
+        .with_html(html)
+        .with_bounds(Rect::default())
+        .with_ipc_handler(move |requisicao| {
+            let _ = proxy_pagina.send_event(Evento::Pagina(requisicao.body().clone()));
+        })
+        .with_navigation_handler(|url| {
+            // Nenhuma navegação para fora: a página é só a embutida.
+            let minuscula = url.to_ascii_lowercase();
+            minuscula.starts_with("about:") || minuscula.starts_with("data:")
+        })
+        .build_as_child(&janela)
+    {
+        Ok(pagina) => pagina,
+        Err(erro) => {
+            caixa_de_erro(
+                "Lastro Rust",
+                &format!(
+                    "Não consegui iniciar o motor da janela (WebView2).\n\n\
+                     Ele já vem no Windows 11. Se o seu Windows for mais antigo, \
+                     instale o \"Microsoft Edge WebView2 Runtime\" no site da \
+                     Microsoft e abra o Lastro Rust de novo.\n\nDetalhe: {erro}"
+                ),
+            );
+            return;
+        }
+    };
+
+    let gerenciador_sensores = Arc::new(core::sensores::Gerenciador::novo());
+    let config_overlay = compartilhado
+        .lock()
+        .map(|comp| comp.config.overlay.clone())
+        .unwrap_or_default();
+    gerenciador_sensores.config_overlay(config_overlay.clone());
+    let overlay_janela =
+        overlay_janela::OverlayJanela::novo(config_overlay);
+    overlay_janela::iniciar(
+        overlay_janela.clone(),
+        gerenciador_sensores.estado.clone(),
+    );
+    let atualizacao = core::atualizacao::novo_estado();
+    let verificar_agora = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recado_atualizacao = core::atualizacao::limpar_e_ler_resultado();
+    let mut app = App {
+        gerenciador_sensores: gerenciador_sensores.clone(),
+        overlay_janela: overlay_janela.clone(),
+        janela,
+        _contexto: contexto,
+        pagina,
+        proxy: proxy.clone(),
+        compartilhado: compartilhado.clone(),
+        atualizacao: atualizacao.clone(),
+        verificar_agora: verificar_agora.clone(),
+        recado_atualizacao,
+        ultimo_estado: None,
+        ultimo_estatico: None,
+        ultimos_instalados: None,
+    };
+    app.ajustar_tamanho();
+    let estado_sensores = gerenciador_sensores.estado.clone();
+    let gerenciador_coleta = gerenciador_sensores.clone();
+    let compartilhado_atualizacao = compartilhado.clone();
+    let atualizacao_coleta = atualizacao.clone();
+    lancar_thread("coleta", move || {
+        thread_coleta(
+            proxy,
+            compartilhado,
+            atualizacao_coleta,
+            estado_sensores,
+            overlay_janela,
+            gerenciador_coleta,
+        )
+    });
+    lancar_thread("atualizacao", move || {
+        thread_atualizacao(atualizacao, compartilhado_atualizacao, verificar_agora)
+    });
+
+    event_loop.run(move |evento, _alvo, fluxo| {
+        *fluxo = ControlFlow::Wait;
+        match evento {
+            Event::UserEvent(evento) => {
+                let fechar = matches!(evento, Evento::FecharParaAtualizar);
+                if let Err(erro) =
+                    core::executar_protegido("tratamento de evento", || app.tratar_evento(evento))
+                {
+                    app.aviso(erro, true);
+                }
+                if fechar {
+                    *fluxo = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => {
+                    core::log("janela fechada por ele; encerrando");
+                    app.gerenciador_sensores.encerrar();
+                    *fluxo = ControlFlow::Exit;
+                }
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    app.ajustar_tamanho();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    });
+}
