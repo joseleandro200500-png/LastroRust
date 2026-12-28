@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.4 — Edição Leandro
+# Lastro Rust 0.9.5 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,31 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.5 — helper elevado de tuning
+
+- **Print do Leandro (2026-12-28 20:41, RTX 5060):** casamento
+  NVAPI×NVML resolvido, mas o Aplicar foi parcial — curva VF e
+  fan recusados com `NVAPI_INVALID_USER_PRIVILEGE (-137)`,
+  power limit com NVML `Insufficient Permissions (4)`, memória
+  e temp limit sem ler o valor atual. O driver exige
+  administrador para escrita.
+- **Helper elevado:** Aplicar/Reset pede **UAC uma vez** e sobe
+  o próprio `LastroRust.exe --tuning-elevado`; o app principal
+  segue sem administrador. O helper fica vivo na sessão para o
+  tick da curva de fan e a restauração ao fechar, sem UAC a
+  cada escrita. Pedido/resposta em arquivo de sessão com token
+  aleatório + sequência; o helper revalida/clampa o perfil e
+  recusa ação desconhecida. Recusar o UAC mostra o erro na
+  página e o resto do programa segue normal. Sem heartbeat do
+  app por 20 s, o helper restaura e sai.
+- **Memória:** offset atual/escrita pela API nova
+  `nvmlDeviceGet/SetClockOffsets`, com fallback à antiga.
+  Temp limit lido no helper e devolvido para a página.
+- **Tick de fan:** erro de privilégio para o loop com aviso,
+  em vez de tentar escrita sem permissão a cada segundo.
+- **Portão de release continua:** sem release até a reinspeção
+  externa B1–B9 e o teste manual nos dois PCs.
 
 ## Novidades da 0.9.4 — Tuning GPU na RTX 5060 real
 

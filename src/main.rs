@@ -1771,6 +1771,17 @@ fn main() {
     // Panic hook ANTES do primeiro log (0.9.2): panic dentro da
     // primeira escrita de log não pode fechar em silêncio.
     instalar_panic_hook();
+    // Helper elevado de tuning (0.9.5): sem janela, sem mutex
+    // de instancia unica; escreve no driver com o UAC dado.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(posicao) = args.iter().position(|a| a == "--tuning-elevado") {
+        if let (Some(dir), Some(token)) =
+            (args.get(posicao + 1), args.get(posicao + 2))
+        {
+            core::tuning::executar_helper_elevado(dir, token);
+            return;
+        }
+    }
     core::log(&format!(
         "Lastro Rust {} iniciado (log em {})",
         core::VERSAO,

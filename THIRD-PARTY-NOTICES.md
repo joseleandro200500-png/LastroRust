@@ -1,4 +1,4 @@
-# Componentes de terceiros — Lastro Rust 0.9.4
+# Componentes de terceiros — Lastro Rust 0.9.5
 
 A interface e o núcleo do Lastro Rust são código original em Rust
 (inspirado no Lastro de murilaiooo, Apache 2.0 — nenhum código do

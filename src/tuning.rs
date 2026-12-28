@@ -975,7 +975,7 @@ impl TuningConfig {
 /// só o que pode escrever de verdade (faixa lida, subsistema
 /// presente, GPU casada). `false` = desabilitado fail-closed;
 /// o motivo vai em `EstadoTuning.avisos`.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct CapacidadeEscrita {
     pub curva_vf: bool,
     pub core_offset: bool,
@@ -994,7 +994,7 @@ pub struct CapacidadeEscrita {
 /// Faixas e valores atuais lidos da placa (o que a página usa
 /// para habilitar/prender cada slider). None = driver não expôs
 /// e o controle correspondente fica desabilitado.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EstadoTuning {
     pub disponivel: bool,
     /// Motivo quando indisponível (ex.: sem GPU NVIDIA).
@@ -1027,7 +1027,7 @@ pub struct EstadoTuning {
     pub avisos: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FanGpu {
     pub id: u32,
     pub rpm: Option<u32>,
@@ -1045,7 +1045,7 @@ pub struct FanGpu {
 /// aceito (leitura de volta), erro visível quando o driver
 /// recusa, quando a faixa é desconhecida ou quando o
 /// subsistema está ausente.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultadoAplicar {
     pub linhas: Vec<LinhaResultado>,
     /// Todas as linhas sem erro (leitura de volta conferida).
@@ -1059,7 +1059,7 @@ impl ResultadoAplicar {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinhaResultado {
     pub funcao: String,
     pub pedido: String,
@@ -1084,6 +1084,76 @@ impl LinhaResultado {
             erro: Some(erro),
         }
     }
+}
+
+
+/// Pedido do app para o helper elevado de tuning (0.9.5).
+/// O driver 621.61 exige administrador para escrita NVAPI/NVML
+/// (NVAPI_INVALID_USER_PRIVILEGE -137, NVML codigo 4); o app
+/// segue sem admin e o Aplicar/Reset sobe o proprio exe em
+/// modo `--tuning-elevado` com UAC uma vez por sessao.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PedidoHelper {
+    pub token: String,
+    pub seq: u64,
+    /// "aplicar" | "reset" | "fechar" | "ping"
+    pub acao: String,
+    #[serde(default)]
+    pub perfil: Option<PerfilTuning>,
+}
+
+/// Resposta do helper: resultado pedido x aceito + estado
+/// relido no processo elevado (memoria/temp limit atuais).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RespostaHelper {
+    pub token: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub resultado: Option<ResultadoAplicar>,
+    #[serde(default)]
+    pub estado: Option<EstadoTuning>,
+    #[serde(default)]
+    pub erro: Option<String>,
+}
+
+/// Valida pedido no helper: token da sessao, sequencia nova,
+/// acao conhecida e perfil revalidado/clampado aqui tambem
+/// (nao confiar so no arquivo). Devolve o perfil validado.
+pub fn validar_pedido_helper(
+    pedido: &PedidoHelper,
+    token_esperado: &str,
+    ultima_seq: u64,
+) -> Result<Option<PerfilTuning>, String> {
+    if token_esperado.is_empty() || pedido.token != token_esperado {
+        return Err("token de sessao invalido".into());
+    }
+    if pedido.seq <= ultima_seq {
+        return Err(format!(
+            "sequencia repetida/velha ({} <= {ultima_seq})",
+            pedido.seq
+        ));
+    }
+    match pedido.acao.as_str() {
+        "aplicar" => {
+            let perfil = pedido
+                .perfil
+                .clone()
+                .ok_or("aplicar sem perfil")?
+                .validado();
+            Ok(Some(perfil))
+        }
+        "reset" | "fechar" | "ping" => Ok(None),
+        outra => Err(format!("acao desconhecida: {outra}")),
+    }
+}
+
+/// Erro de privilegio do driver (escrita sem elevacao).
+pub fn erro_de_privilegio(texto: &str) -> bool {
+    texto.contains("INVALID_USER_PRIVILEGE")
+        || texto.contains("-137")
+        || texto.contains("Insufficient Permissions")
+        || texto.contains("(código 4)")
+        || texto.contains("(codigo 4)")
 }
 
 // ---------------------------------------------------------------------
@@ -1121,6 +1191,9 @@ impl GerenciadorTuning {
         (None, Vec::new())
     }
 }
+
+#[cfg(not(windows))]
+pub fn executar_helper_elevado(_dir: &str, _token: &str) {}
 
 #[cfg(windows)]
 mod win {
@@ -2216,6 +2289,40 @@ mod win {
                 MEM_OFFSET_LIMITES_MHZ)
             .filter(|f| *f != (0, 0))
         }
+        /// Offset atual de memoria: API nova GetClockOffsets
+        /// (campo offset) e fallback a antiga. A antiga nao
+        /// responde no GeForce/driver 621.61 (print 0.9.4).
+        fn mem_offset_atual(&self) -> Option<i32> {
+            if let Some(f) = simbolo::<unsafe extern "system" fn(usize, *mut u8) -> NvmlRet>(
+                self.modulo, "nvmlDeviceGetClockOffsets")
+            {
+                let mut buffer = [0u8; 24];
+                buffer[0..4].copy_from_slice(&((1u32 << 24) | 24).to_le_bytes());
+                buffer[4..8].copy_from_slice(&2u32.to_le_bytes());
+                if unsafe { f(self.aparelho, buffer.as_mut_ptr()) } == 0 {
+                    return Some(ler_i32(&buffer, 12));
+                }
+            }
+            self.ler_i32("nvmlDeviceGetMemClkVfOffset")
+        }
+        fn escrever_mem_offset(&self, alvo: i32) -> Result<(), String> {
+            if let Some(f) = simbolo::<unsafe extern "system" fn(usize, *mut u8) -> NvmlRet>(
+                self.modulo, "nvmlDeviceSetClockOffsets")
+            {
+                let mut buffer = [0u8; 24];
+                buffer[0..4].copy_from_slice(&((1u32 << 24) | 24).to_le_bytes());
+                buffer[4..8].copy_from_slice(&2u32.to_le_bytes());
+                buffer[12..16].copy_from_slice(&alvo.to_le_bytes());
+                let codigo = unsafe { f(self.aparelho, buffer.as_mut_ptr()) };
+                if codigo == 0 {
+                    return Ok(());
+                }
+                // Sem privilegio a nova tambem recusa: devolve o
+                // erro dela (nao mascara com a antiga).
+                return Err(self.erro_texto(codigo));
+            }
+            self.escrever_i32("nvmlDeviceSetMemClkVfOffset", alvo)
+        }
         fn mem_faixa(&self) -> Option<(i32, i32)> {
             Some(faixa_ou_conservadora(self.mem_faixa_lida(),
                 MEM_OFFSET_CONSERVADOR_MHZ).0)
@@ -2300,8 +2407,22 @@ mod win {
         Fechar,
     }
 
+    /// Cliente do helper elevado (0.9.5): pasta de sessao com
+    /// pedido/resposta em arquivo + token aleatorio.
+    struct HelperCliente {
+        dir: std::path::PathBuf,
+        token: String,
+        seq: u64,
+    }
+
     pub struct GerenciadorTuning {
         interno: Mutex<Interno>,
+        /// Some = helper elevado vivo nesta sessao (UAC ja dado).
+        helper: Mutex<Option<HelperCliente>>,
+        /// true dentro do processo helper: escreve direto.
+        local: bool,
+        /// Ultimo estado relido pelo helper (memoria/temp atuais).
+        cache_helper: Mutex<Option<EstadoTuning>>,
     }
 
     // Os handles NVAPI/NVML só são usados sob o Mutex interno;
@@ -2311,6 +2432,15 @@ mod win {
 
     impl GerenciadorTuning {
         pub fn novo() -> Self {
+            Self::novo_modo(false)
+        }
+
+        /// Dentro do helper elevado: escrita direta, sem UAC novo.
+        pub fn novo_local() -> Self {
+            Self::novo_modo(true)
+        }
+
+        fn novo_modo(local: bool) -> Self {
             let (mut nvapi, motivo_nvapi) = match Nvapi::abrir() {
                 Ok(n) => (Some(n), None),
                 Err(e) => (None, Some(e)),
@@ -2362,6 +2492,9 @@ mod win {
                 crate::log(&format!("tuning GPU indisponível: {m}"));
             }
             GerenciadorTuning {
+                helper: Mutex::new(None),
+                local,
+                cache_helper: Mutex::new(None),
                 interno: Mutex::new(Interno {
                     nvapi,
                     nvml,
@@ -2403,7 +2536,7 @@ mod win {
             if let Some(nvml) = &interno.nvml {
                 estado.gpu_nome = nvml.nome.clone();
                 estado.driver = nvml.driver.clone();
-                estado.mem_offset_mhz = nvml.ler_i32("nvmlDeviceGetMemClkVfOffset");
+                estado.mem_offset_mhz = nvml.mem_offset_atual();
                 estado.mem_offset_faixa = nvml.mem_faixa();
                 if nvml.mem_faixa_lida().is_none() {
                     estado.avisos.push(format!(
@@ -2494,6 +2627,25 @@ mod win {
             if let Some(aviso) = &interno.aviso_fan {
                 estado.avisos.push(aviso.clone());
             }
+            drop(interno);
+            if !self.local {
+                if let Ok(cache) = self.cache_helper.lock() {
+                    if let Some(helper_estado) = &*cache {
+                        if estado.mem_offset_mhz.is_none() {
+                            estado.mem_offset_mhz = helper_estado.mem_offset_mhz;
+                        }
+                        if estado.temp_limit_c.is_none() {
+                            estado.temp_limit_c = helper_estado.temp_limit_c;
+                        }
+                    }
+                }
+                if self.helper_ativo() {
+                    estado.avisos.push(
+                        "helper elevado de tuning ativo (UAC ja dado nesta sessao)"
+                            .into(),
+                    );
+                }
+            }
             estado
         }
 
@@ -2505,15 +2657,126 @@ mod win {
             }
         }
 
+
+        // ---------- Helper elevado (0.9.5) ----------
+        // O driver exige administrador para escrita NVAPI/NVML.
+        // Aplicar/Reset sobe o proprio exe com UAC uma vez; o
+        // helper fica vivo p/ tick da curva de fan e restauracao
+        // ao fechar. App principal segue sem admin.
+
+        fn helper_ativo(&self) -> bool {
+            self.helper.lock().map(|h| h.is_some()).unwrap_or(false)
+        }
+
+        fn enviar_helper(
+            &self,
+            acao: &str,
+            perfil: Option<PerfilTuning>,
+        ) -> Result<RespostaHelper, String> {
+            let mut guard = self
+                .helper
+                .lock()
+                .map_err(|_| "helper de tuning envenenado".to_string())?;
+            if guard.is_none() {
+                *guard = Some(subir_helper()?);
+            }
+            let cliente = guard.as_mut().unwrap();
+            cliente.seq += 1;
+            let seq = cliente.seq;
+            let pedido = PedidoHelper {
+                token: cliente.token.clone(),
+                seq,
+                acao: acao.to_string(),
+                perfil,
+            };
+            escrever_json_atomico(&cliente.dir.join("pedido.json"), &pedido)?;
+            let _ = std::fs::write(cliente.dir.join("heartbeat.txt"), seq.to_string());
+            let prazo = std::time::Instant::now()
+                + std::time::Duration::from_secs(30);
+            loop {
+                if let Ok(texto) =
+                    std::fs::read_to_string(cliente.dir.join("resposta.json"))
+                {
+                    if let Ok(resposta) =
+                        serde_json::from_str::<RespostaHelper>(&texto)
+                    {
+                        if resposta.seq == seq
+                            && resposta.token == cliente.token
+                        {
+                            if let Some(estado) = &resposta.estado {
+                                if let Ok(mut cache) = self.cache_helper.lock()
+                                {
+                                    *cache = Some(estado.clone());
+                                }
+                            }
+                            return Ok(resposta);
+                        }
+                    }
+                }
+                if std::time::Instant::now() > prazo {
+                    return Err(
+                        "helper elevado nao respondeu em 30 s (detalhe no log)"
+                            .into(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+
+        fn aplicar_via_helper(
+            &self,
+            acao: &str,
+            perfil: Option<PerfilTuning>,
+        ) -> ResultadoAplicar {
+            match self.enviar_helper(acao, perfil) {
+                Ok(resposta) => {
+                    if let Some(erro) = resposta.erro {
+                        ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                            "Tuning (helper elevado)",
+                            acao.into(),
+                            erro,
+                        )])
+                    } else {
+                        resposta.resultado.unwrap_or_else(|| {
+                            ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                                "Tuning (helper elevado)",
+                                acao.into(),
+                                "helper respondeu sem resultado".into(),
+                            )])
+                        })
+                    }
+                }
+                Err(e) => {
+                    crate::log(&format!("tuning helper: {e}"));
+                    ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                        "Tuning (helper elevado)",
+                        acao.into(),
+                        e,
+                    )])
+                }
+            }
+        }
+
         pub fn aplicar(&self, perfil: &PerfilTuning) -> ResultadoAplicar {
-            self.aplicar_modo(perfil, ModoAplicar::Aplicar)
+            if self.local {
+                self.aplicar_modo(perfil, ModoAplicar::Aplicar)
+            } else {
+                self.aplicar_via_helper(
+                    "aplicar",
+                    Some(perfil.clone().validado()),
+                )
+            }
         }
 
         pub fn reset(&self) -> ResultadoAplicar {
-            self.aplicar_modo(
-                &PerfilTuning::padrao("padrão da placa"),
-                ModoAplicar::Reset,
-            )
+            if self.local {
+                self.aplicar_modo(
+                    &PerfilTuning::padrao("padrão da placa"),
+                    ModoAplicar::Reset,
+                )
+            } else {
+                self.aplicar_via_helper("reset", None)
+            }
         }
 
         fn aplicar_modo(
@@ -2733,7 +2996,7 @@ mod win {
                         Some(alvo) => {
                             let original_guardado =
                                 originais.mem_mhz.is_some();
-                            let atual = nvml.ler_i32("nvmlDeviceGetMemClkVfOffset");
+                            let atual = nvml.mem_offset_atual();
                             if !original_guardado && atual.is_none() {
                                 linhas.push(LinhaResultado::erro(
                                     "Memória",
@@ -2746,11 +3009,9 @@ mod win {
                                     originais.mem_mhz = atual;
                                 }
                                 *aplicado = true;
-                                match nvml
-                                    .escrever_i32("nvmlDeviceSetMemClkVfOffset", alvo)
+                                match nvml.escrever_mem_offset(alvo)
                                 {
-                                    Ok(()) => match nvml
-                                        .ler_i32("nvmlDeviceGetMemClkVfOffset")
+                                    Ok(()) => match nvml.mem_offset_atual()
                                     {
                                         Some(relido)
                                             if (relido - alvo).abs() <= 5 =>
@@ -3404,6 +3665,19 @@ mod win {
         /// volta ao automático e avisa. Nunca apaga a curva
         /// desistindo com o fan em manual baixo.
         pub fn tick_fan(&self) {
+            if !self.local {
+                // Quem enforca curva/manual e o helper elevado;
+                // aqui so o heartbeat p/ ele saber que o app vive.
+                if let Ok(guard) = self.helper.lock() {
+                    if let Some(cliente) = &*guard {
+                        let _ = std::fs::write(
+                            cliente.dir.join("heartbeat.txt"),
+                            cliente.seq.to_string(),
+                        );
+                    }
+                }
+                return;
+            }
             let mut guard = self.travar();
             let Interno {
                 nvapi,
@@ -3478,6 +3752,18 @@ mod win {
                         }
                     }
                 }
+                Err(e) if erro_de_privilegio(&e) => {
+                    // Sem elevacao nao adianta tentar a cada tick:
+                    // para, avisa e espera Aplicar (UAC) de novo.
+                    *modo_fan = ModoFan::Automatico;
+                    *ultimo_pct_fan = None;
+                    *aviso_fan = Some(format!(
+                        "fan GPU: driver exige administrador ({e}); curva/manual parados — clique Aplicar para dar o UAC"
+                    ));
+                    crate::log(&format!(
+                        "tuning fan GPU: privilegio recusado, tick parado: {e}"
+                    ));
+                }
                 Err(e) => {
                     *falhas_tick += 1;
                     *ultimo_pct_fan = None;
@@ -3527,6 +3813,26 @@ mod win {
         /// mexeu (originais guardados + fan ao automático/original).
         /// Melhor esforço, com log de cada falha.
         pub fn restaurar_ao_fechar(&self) {
+            if !self.local {
+                if self.helper_ativo() {
+                    crate::log(
+                        "tuning: pedindo ao helper elevado restaurar e sair",
+                    );
+                    let resultado = self.aplicar_via_helper("fechar", None);
+                    for linha in &resultado.linhas {
+                        if let Some(erro) = &linha.erro {
+                            crate::log(&format!(
+                                "tuning restaurar (helper) {}: {erro}",
+                                linha.funcao
+                            ));
+                        }
+                    }
+                    if let Ok(mut guard) = self.helper.lock() {
+                        *guard = None;
+                    }
+                }
+                return;
+            }
             let (aplicado, modo_fan) = {
                 let interno = self.travar();
                 (interno.aplicado, interno.modo_fan.clone())
@@ -3549,10 +3855,272 @@ mod win {
             }
         }
     }
+
+    // ---------- Processo helper elevado ----------
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algoritmo: Handle,
+            buffer: *mut u8,
+            tamanho: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        tamanho: u32,
+        mascara: u32,
+        janela: Handle,
+        verbo: *const u16,
+        arquivo: *const u16,
+        parametros: *const u16,
+        diretorio: *const u16,
+        mostrar: i32,
+        instancia: Handle,
+        lista_id: *mut c_void,
+        classe: *const u16,
+        chave_classe: Handle,
+        tecla: u32,
+        icone_ou_monitor: Handle,
+        processo: Handle,
+    }
+
+    fn aleatorio_hex(bytes: usize) -> String {
+        let mut buffer = vec![0u8; bytes];
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr(),
+                bytes as u32,
+                0x2,
+            )
+        };
+        if status != 0 {
+            // Reserva fraca so p/ nao travar: tempo + pid.
+            let semente = format!(
+                "{}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                std::process::id()
+            );
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b = semente.as_bytes()[i % semente.len()] ^ (i as u8).wrapping_mul(31);
+            }
+        }
+        buffer.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn escrever_json_atomico<T: serde::Serialize>(
+        destino: &std::path::Path,
+        valor: &T,
+    ) -> Result<(), String> {
+        let texto = serde_json::to_string(valor)
+            .map_err(|e| format!("serializar pedido/resposta: {e}"))?;
+        let tmp = destino.with_extension("tmp");
+        std::fs::write(&tmp, texto)
+            .map_err(|e| format!("escrever {}: {e}", tmp.display()))?;
+        let _ = std::fs::remove_file(destino);
+        std::fs::rename(&tmp, destino)
+            .map_err(|e| format!("renomear p/ {}: {e}", destino.display()))
+    }
+
+    /// Sobe o proprio exe elevado (UAC) em modo helper e espera
+    /// o pronto.json. Erro 1223 = ele recusou o UAC.
+    fn subir_helper() -> Result<HelperCliente, String> {
+        let dir = crate::pasta_dados()
+            .join(format!("tuning-sessao-{}", aleatorio_hex(8)));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("criar pasta de sessao do tuning: {e}"))?;
+        let token = aleatorio_hex(32);
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("nao achei o proprio exe: {e}"))?;
+        let parametros = format!(
+            "--tuning-elevado \"{}\" {}",
+            dir.display(),
+            token
+        );
+        crate::log("tuning: pedindo UAC p/ helper elevado (uma vez na sessao)");
+        let verbo = largo("runas");
+        let arquivo = largo(&exe.display().to_string());
+        let params = largo(&parametros);
+        let diretorio = largo(
+            &exe.parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
+        let mut info = ShellExecuteInfoW {
+            tamanho: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            mascara: 0x40, // SEE_MASK_NOCLOSEPROCESS
+            janela: std::ptr::null_mut(),
+            verbo: verbo.as_ptr(),
+            arquivo: arquivo.as_ptr(),
+            parametros: params.as_ptr(),
+            diretorio: diretorio.as_ptr(),
+            mostrar: 0, // SW_HIDE
+            instancia: std::ptr::null_mut(),
+            lista_id: std::ptr::null_mut(),
+            classe: std::ptr::null(),
+            chave_classe: std::ptr::null_mut(),
+            tecla: 0,
+            icone_ou_monitor: std::ptr::null_mut(),
+            processo: std::ptr::null_mut(),
+        };
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let erro = unsafe { GetLastError() };
+            if erro == 1223 {
+                return Err(
+                    "voce recusou a permissao de administrador (UAC) — tuning nao aplicado; o resto do programa segue normal"
+                        .into(),
+                );
+            }
+            return Err(format!(
+                "o Windows nao deixou abrir o helper como administrador (codigo {erro})"
+            ));
+        }
+        // Espera o helper dizer pronto (tempo do UAC incluido).
+        let prazo =
+            std::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            if let Ok(texto) = std::fs::read_to_string(dir.join("pronto.json")) {
+                if let Ok(resposta) =
+                    serde_json::from_str::<RespostaHelper>(&texto)
+                {
+                    if resposta.token == token {
+                        crate::log("tuning: helper elevado pronto");
+                        return Ok(HelperCliente { dir, token, seq: 0 });
+                    }
+                }
+            }
+            if std::time::Instant::now() > prazo {
+                return Err(
+                    "helper elevado nao ficou pronto em 90 s (detalhe no log)"
+                        .into(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+
+    /// Modo `--tuning-elevado <dir> <token>`: processo elevado
+    /// persistente da sessao. Tick de fan proprio (1 s),
+    /// heartbeat do app: sem sinal por 20 s, restaura e sai.
+    pub fn executar_helper_elevado(dir: &str, token: &str) {
+        let dir = std::path::PathBuf::from(dir);
+        crate::log("tuning helper elevado iniciado");
+        let gerenciador =
+            std::sync::Arc::new(GerenciadorTuning::novo_local());
+        let tick = gerenciador.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            tick.tick_fan();
+        });
+        let pronto = RespostaHelper {
+            token: token.to_string(),
+            seq: 0,
+            resultado: None,
+            estado: Some(gerenciador.estado()),
+            erro: None,
+        };
+        if let Err(e) = escrever_json_atomico(&dir.join("pronto.json"), &pronto)
+        {
+            crate::log(&format!("tuning helper: pronto falhou: {e}"));
+            return;
+        }
+        let mut ultima_seq: u64 = 0;
+        let mut ultimo_heartbeat = std::time::Instant::now();
+        loop {
+            if let Ok(meta) = std::fs::metadata(dir.join("heartbeat.txt")) {
+                if let Ok(modificado) = meta.modified() {
+                    if modificado.elapsed().map(|d| d.as_secs() < 5).unwrap_or(false) {
+                        ultimo_heartbeat = std::time::Instant::now();
+                    }
+                }
+            }
+            if ultimo_heartbeat.elapsed().as_secs() > 20 {
+                crate::log(
+                    "tuning helper: app sumiu (sem heartbeat), restaurando e saindo",
+                );
+                gerenciador.restaurar_ao_fechar();
+                return;
+            }
+            let pedido: Option<PedidoHelper> =
+                std::fs::read_to_string(dir.join("pedido.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok());
+            if let Some(pedido) = pedido {
+                if pedido.seq > ultima_seq {
+                    let resposta = match validar_pedido_helper(
+                        &pedido,
+                        token,
+                        ultima_seq,
+                    ) {
+                        Ok(perfil) => {
+                            ultima_seq = pedido.seq;
+                            let resultado = match pedido.acao.as_str() {
+                                "aplicar" => perfil
+                                    .as_ref()
+                                    .map(|p| gerenciador.aplicar(p)),
+                                "reset" => Some(gerenciador.reset()),
+                                "fechar" => {
+                                    gerenciador.restaurar_ao_fechar();
+                                    None
+                                }
+                                _ => None, // ping
+                            };
+                            RespostaHelper {
+                                token: token.to_string(),
+                                seq: pedido.seq,
+                                resultado,
+                                estado: Some(gerenciador.estado()),
+                                erro: None,
+                            }
+                        }
+                        Err(e) => {
+                            crate::log(&format!(
+                                "tuning helper: pedido recusado: {e}"
+                            ));
+                            RespostaHelper {
+                                token: token.to_string(),
+                                seq: pedido.seq,
+                                resultado: None,
+                                estado: None,
+                                erro: Some(e),
+                            }
+                        }
+                    };
+                    let fechar = pedido.acao == "fechar"
+                        && resposta.erro.is_none();
+                    if let Err(e) = escrever_json_atomico(
+                        &dir.join("resposta.json"),
+                        &resposta,
+                    ) {
+                        crate::log(&format!(
+                            "tuning helper: resposta falhou: {e}"
+                        ));
+                    }
+                    if fechar {
+                        crate::log("tuning helper: fechando a pedido do app");
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win::GerenciadorTuning;
+pub use win::{executar_helper_elevado, GerenciadorTuning};
 
 #[cfg(test)]
 mod testes {
@@ -3579,6 +4147,46 @@ mod testes {
             max_pct: max,
             manual: true,
         }
+    }
+
+    #[test]
+    fn pedido_helper_valida_token_seq_acao_e_clampa() {
+        let perfil = PerfilTuning {
+            core_offset_mhz: 99999,
+            fan_manual_pct: Some(5),
+            ..Default::default()
+        };
+        let pedido = PedidoHelper {
+            token: "abc".into(),
+            seq: 2,
+            acao: "aplicar".into(),
+            perfil: Some(perfil),
+        };
+        let validado = validar_pedido_helper(&pedido, "abc", 1)
+            .unwrap()
+            .unwrap();
+        assert!(validado.core_offset_mhz <= 1000);
+        assert_eq!(validado.fan_manual_pct, Some(20));
+        assert!(validar_pedido_helper(&pedido, "errado", 1).is_err());
+        assert!(validar_pedido_helper(&pedido, "abc", 2).is_err());
+        let desconhecida = PedidoHelper {
+            acao: "apagar-tudo".into(),
+            ..pedido.clone()
+        };
+        assert!(validar_pedido_helper(&desconhecida, "abc", 1).is_err());
+        let sem_perfil = PedidoHelper { perfil: None, ..pedido };
+        assert!(validar_pedido_helper(&sem_perfil, "abc", 1).is_err());
+    }
+
+    #[test]
+    fn erro_de_privilegio_reconhece_driver() {
+        assert!(erro_de_privilegio(
+            "driver recusou: NVAPI_INVALID_USER_PRIVILEGE (código -137)"
+        ));
+        assert!(erro_de_privilegio(
+            "driver recusou: Insufficient Permissions (código 4)"
+        ));
+        assert!(!erro_de_privilegio("driver recusou: NVAPI_ERROR (-1)"));
     }
 
     #[test]
