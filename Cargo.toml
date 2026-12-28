@@ -1,6 +1,6 @@
 [package]
 name = "lastro-rust"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Lastro Rust - monitor de hardware universal para Windows 10/11 x64 (nucleo Rust original; sensores completos opcionais via LibreHardwareMonitorLib MPL-2.0 + PawnIO)"
 license = "Apache-2.0"
@@ -25,7 +25,7 @@ serde_json = "1"
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-# Atualizacao automatica (0.5.0): HTTPS para a API publica do
+# Atualizacao automatica (0.5.1): HTTPS para a API publica do
 # GitHub, mesmo desenho do Muse Compactador/Browser.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls", "gzip"] }
 tao = "0.38.0"

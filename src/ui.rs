@@ -7,118 +7,221 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 <meta charset="utf-8">
 <title>Lastro Rust __VERSAO__ — Edição Leandro</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  :root {
-    --fundo:#0b1220; --painel:#121c2e; --painel2:#16233a; --borda:#22334f;
-    --texto:#e2e8f0; --fraco:#94a3b8; --teal:#2dd4bf; --ambar:#fbbf24;
-    --vermelho:#f87171; --azul:#38bdf8;
+  *{box-sizing:border-box;margin:0;padding:0}
+  :root{
+    --fundo:#070d16;--fundo2:#0a1322;--painel:#101b2d;--painel2:#15243c;
+    --painel3:#0c1626;--borda:#213451;--borda-suave:#1a2a44;
+    --texto:#edf4fb;--fraco:#a7b8cc;--fraco2:#7f93ab;--teal:#2dd4bf;
+    --teal-escuro:#04241f;--ambar:#fbbf24;--vermelho:#fb7185;--azul:#38bdf8;
+    --raio:16px;--raio-p:11px;--sombra:0 14px 34px rgba(0,0,0,.24);
   }
-  body { background:var(--fundo); color:var(--texto);
-         font-family:"Segoe UI", system-ui, sans-serif; font-size:14px;
-         display:flex; height:100vh; overflow:hidden; }
-  nav { width:196px; flex:0 0 196px; background:#0d1626; border-right:1px solid var(--borda);
-        padding:18px 12px; display:flex; flex-direction:column; gap:4px; }
-  nav .marca { font-size:19px; font-weight:700; padding:2px 10px 2px; }
-  nav .marca span { color:var(--teal); }
-  nav .sub { color:var(--fraco); font-size:11px; padding:0 10px 14px; }
-  nav button { background:none; border:none; color:var(--fraco); text-align:left;
-        padding:9px 12px; border-radius:9px; font-size:14px; cursor:pointer; }
-  nav button:hover { background:var(--painel); color:var(--texto); }
-  nav button.ativo { background:var(--painel2); color:var(--teal); font-weight:600; }
-  nav .rodape { margin-top:auto; color:var(--fraco); font-size:11px; padding:10px; line-height:1.5; }
-  main { flex:1; overflow-y:auto; padding:22px 26px 40px; }
-  h1 { font-size:22px; margin-bottom:4px; }
-  h2 { font-size:16px; margin:20px 0 10px; }
-  .descricao { color:var(--fraco); margin-bottom:16px; }
-  .pagina { display:none; }
-  .pagina.ativa { display:block; }
-  #banner { display:none; background:#3b1d1d; border:1px solid var(--vermelho);
-        color:#fecaca; border-radius:10px; padding:11px 14px; margin-bottom:14px; }
-  #aviso { display:none; background:#12312b; border:1px solid var(--teal);
-        color:#ccfbf1; border-radius:10px; padding:11px 14px; margin-bottom:14px;
-        white-space:pre-wrap; }
-  #aviso.erro { background:#3b1d1d; border-color:var(--vermelho); color:#fecaca; }
-  #banner-atualizacao { display:none; background:#12312b; border:1px solid var(--teal);
-        color:#ccfbf1; border-radius:10px; padding:11px 14px; margin-bottom:14px;
-        align-items:center; gap:12px; flex-wrap:wrap; }
-  #banner-atualizacao .texto { flex:1; min-width:220px; }
-  .grade { display:grid; grid-template-columns:repeat(auto-fit,minmax(215px,1fr)); gap:14px; }
-  .cartao { background:var(--painel); border:1px solid var(--borda); border-radius:14px;
-        padding:15px 16px; }
-  .cartao .rotulo { color:var(--fraco); font-size:12px; text-transform:uppercase;
-        letter-spacing:.06em; margin-bottom:5px; }
-  .cartao .valor { font-size:27px; font-weight:700; line-height:1.15; }
-  .cartao .valor small { font-size:14px; color:var(--fraco); font-weight:400; }
-  .cartao .detalhe { color:var(--fraco); font-size:12px; margin-top:5px; line-height:1.5; }
-  .cartao canvas { width:100%; height:44px; margin-top:9px; display:block; }
-  .frase { font-size:17px; margin:2px 0 16px; }
-  .barra { height:9px; background:#0d1626; border-radius:99px; overflow:hidden; margin-top:9px; }
-  .barra > div { height:100%; background:var(--teal); border-radius:99px; transition:width .5s; }
-  .barra > div.quente { background:var(--ambar); }
-  .barra > div.critico { background:var(--vermelho); }
-  table { width:100%; border-collapse:collapse; background:var(--painel);
-        border:1px solid var(--borda); border-radius:12px; overflow:hidden; }
-  th, td { text-align:left; padding:8px 12px; border-bottom:1px solid var(--borda); }
-  th { color:var(--fraco); font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
-  tr:last-child td { border-bottom:none; }
-  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
-  .nota { color:var(--fraco); font-size:12.5px; line-height:1.6; margin-top:10px; }
-  .sem { color:var(--ambar); }
-  .duas { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-  @media (max-width:900px){ .duas{grid-template-columns:1fr;} }
-  button.acao { background:var(--teal); color:#04241f; border:none; border-radius:9px;
-        padding:9px 16px; font-size:14px; font-weight:600; cursor:pointer; }
-  button.acao:hover { filter:brightness(1.1); }
-  button.secundario { background:var(--painel2); color:var(--texto);
-        border:1px solid var(--borda); }
-  button.perigo { background:#3b1d1d; color:#fecaca; border:1px solid var(--vermelho); }
-  button.periodo.ativo { background:var(--teal); color:#04241f; border-color:var(--teal); }
-  .linha-botoes { display:flex; gap:9px; flex-wrap:wrap; margin:12px 0; }
-  label.campo { display:block; margin:14px 0 5px; color:var(--fraco); font-size:13px; }
-  input[type=number], input[type=text], input[type=search] {
-        background:#0d1626; border:1px solid var(--borda); color:var(--texto);
-        border-radius:9px; padding:9px 12px; font-size:14px; width:220px; }
-  input[type=search] { width:340px; max-width:100%; margin-bottom:12px; }
-  .interruptor { display:flex; align-items:center; gap:10px; margin:16px 0; cursor:pointer; }
-  .interruptor input { width:18px; height:18px; accent-color:var(--teal); }
-  .grafico-grande { width:100%; height:150px; display:block; }
-  ul.lista { margin:8px 0 8px 20px; line-height:1.75; color:var(--fraco); }
-  ul.lista b { color:var(--texto); }
-  a { color:var(--azul); }
-  .mono { font-family:Consolas, monospace; font-size:12.5px; color:var(--fraco);
-        word-break:break-all; }
-  select { background:#0d1626; border:1px solid var(--borda); color:var(--texto);
-        border-radius:9px; padding:9px 12px; font-size:14px; width:260px; }
-  input[type=range] { width:260px; accent-color:var(--teal); }
-  .metricas { display:flex; flex-wrap:wrap; gap:6px 22px; margin:8px 0; }
-  .metricas label { display:flex; align-items:center; gap:8px; cursor:pointer; }
-  .metricas input { width:17px; height:17px; accent-color:var(--teal); }
-  .fan-cartao { margin-bottom:14px; }
-  .fan-linha { display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:10px; }
-  .fan-linha input[type=range] { flex:1; min-width:180px; width:auto; }
-  .fan-linha input[type=number] { width:84px; }
-  .fan-rpm { font-size:20px; font-weight:700; }
-  .fan-aviso { background:#2e2410; border:1px solid var(--ambar); color:#fde68a;
-        border-radius:10px; padding:10px 13px; margin:12px 0; display:none; }
+  html{color-scheme:dark}
+  body{background:
+      radial-gradient(900px 480px at 88% -10%,rgba(45,212,191,.10),transparent 60%),
+      radial-gradient(760px 520px at -10% 110%,rgba(56,189,248,.07),transparent 60%),
+      linear-gradient(180deg,var(--fundo2),var(--fundo));
+    color:var(--texto);font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+    font-size:14px;display:flex;height:100vh;overflow:hidden;-webkit-font-smoothing:antialiased}
+  ::selection{background:rgba(45,212,191,.35)}
+  button,input,select{font:inherit}
+  button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{
+    outline:2px solid var(--teal);outline-offset:2px}
+  /* ---------- navegação ---------- */
+  nav{width:222px;flex:0 0 222px;background:rgba(9,17,30,.88);
+    border-right:1px solid var(--borda-suave);padding:20px 14px 16px;
+    display:flex;flex-direction:column;gap:3px;overflow-y:auto}
+  .marca-linha{display:flex;align-items:center;gap:11px;padding:2px 8px 4px}
+  .marca-icone{width:36px;height:36px;flex:0 0 36px;border-radius:11px;
+    background:linear-gradient(145deg,#134e4a,#0f766e);display:grid;place-items:center;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 8px 18px rgba(0,0,0,.28)}
+  .marca-icone svg{width:21px;height:21px;stroke:#ccfbf1}
+  nav .marca{font-size:19px;font-weight:750;letter-spacing:-.02em;line-height:1.1}
+  nav .marca span{color:var(--teal)}
+  nav .sub{color:var(--fraco2);font-size:11px;padding:0 8px 16px 55px;margin-top:-8px}
+  nav button{display:flex;align-items:center;gap:11px;background:none;border:1px solid transparent;
+    color:var(--fraco);text-align:left;padding:9px 11px;border-radius:12px;
+    font-size:14px;cursor:pointer;transition:background .16s,color .16s,border-color .16s}
+  nav button svg{width:18px;height:18px;flex:0 0 18px;stroke:currentColor;fill:none;
+    stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  nav button:hover{background:rgba(21,36,60,.75);color:var(--texto)}
+  nav button.ativo{background:linear-gradient(90deg,rgba(45,212,191,.16),rgba(45,212,191,.05));
+    border-color:rgba(45,212,191,.32);color:#99f6e4;font-weight:650;
+    box-shadow:inset 3px 0 0 var(--teal)}
+  nav .rodape{margin-top:auto;padding:14px 9px 2px;border-top:1px solid var(--borda-suave);
+    color:var(--fraco2);font-size:11.5px;line-height:1.65}
+  nav .rodape b{color:var(--fraco);font-weight:650}
+  .ponto{display:inline-block;width:7px;height:7px;border-radius:50%;background:#64748b;
+    margin-right:6px;vertical-align:1px}
+  .ponto.on{background:var(--teal);box-shadow:0 0 0 3px rgba(45,212,191,.16)}
+  .ponto.alerta{background:var(--ambar);box-shadow:0 0 0 3px rgba(251,191,36,.16)}
+  /* ---------- conteúdo ---------- */
+  main{flex:1;overflow-y:auto;padding:28px clamp(20px,3.2vw,44px) 48px;scrollbar-color:#2b4264 transparent}
+  main::-webkit-scrollbar,nav::-webkit-scrollbar{width:10px}
+  main::-webkit-scrollbar-thumb,nav::-webkit-scrollbar-thumb{background:#243a5c;border-radius:99px;
+    border:2px solid var(--fundo)}
+  .pagina{display:none;max-width:1240px;margin:0 auto}
+  .pagina.ativa{display:block;animation:entrar .22s ease-out}
+  @keyframes entrar{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+  h1{font-size:clamp(25px,2.4vw,34px);font-weight:760;letter-spacing:-.03em;margin-bottom:6px}
+  h2{font-size:16px;font-weight:700;letter-spacing:-.01em;margin:26px 0 12px}
+  .descricao{color:var(--fraco);line-height:1.6;max-width:860px;margin-bottom:18px}
+  .frase{font-size:17px;color:#cbd8e8;margin:2px 0 18px}
+  #banner,#aviso,#banner-atualizacao{display:none;border-radius:14px;padding:13px 16px;
+    margin:0 auto 16px;max-width:1240px;line-height:1.5}
+  #banner{background:rgba(251,113,133,.12);border:1px solid rgba(251,113,133,.55);color:#ffe4e6}
+  #aviso{background:rgba(45,212,191,.11);border:1px solid rgba(45,212,191,.5);
+    color:#ccfbf1;white-space:pre-wrap}
+  #aviso.erro{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.55);color:#ffe4e6}
+  #banner-atualizacao{background:linear-gradient(90deg,rgba(45,212,191,.16),rgba(56,189,248,.08));
+    border:1px solid rgba(45,212,191,.5);color:#e6fff9;align-items:center;gap:12px;flex-wrap:wrap;
+    box-shadow:var(--sombra)}
+  #banner-atualizacao .texto{flex:1;min-width:230px}
+  /* faixa de estado do Início */
+  .estado-faixa{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 18px}
+  .estado-pill{display:flex;align-items:center;gap:8px;background:rgba(16,27,45,.82);
+    border:1px solid var(--borda-suave);border-radius:999px;padding:8px 14px;
+    color:var(--fraco);font-size:12.5px}
+  .estado-pill b{color:var(--texto);font-weight:650}
+  /* ---------- cartões e medidores ---------- */
+  .grade{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+  .cartao{position:relative;background:linear-gradient(180deg,rgba(24,40,64,.92),rgba(14,25,42,.96));
+    border:1px solid var(--borda-suave);border-radius:var(--raio);padding:18px;
+    box-shadow:0 10px 26px rgba(0,0,0,.18);overflow:hidden}
+  .cartao::before{content:"";position:absolute;inset:0 0 auto;height:1px;
+    background:linear-gradient(90deg,transparent,rgba(153,246,228,.28),transparent)}
+  .cartao .rotulo{color:var(--fraco2);font-size:11px;font-weight:700;
+    text-transform:uppercase;letter-spacing:.11em;margin-bottom:7px}
+  .cartao .valor{font-size:34px;font-weight:780;letter-spacing:-.035em;line-height:1.05;
+    font-variant-numeric:tabular-nums}
+  .cartao .valor small{font-size:15px;color:var(--fraco);font-weight:550;letter-spacing:0}
+  .cartao .detalhe{color:var(--fraco);font-size:12.5px;margin-top:7px;line-height:1.55;
+    overflow-wrap:anywhere}
+  .cartao canvas{width:100%;height:46px;margin-top:12px;display:block}
+  .barra{height:8px;background:#0a1526;border:1px solid rgba(255,255,255,.04);
+    border-radius:99px;overflow:hidden;margin-top:12px}
+  .barra>div{height:100%;width:0;background:linear-gradient(90deg,#0d9488,var(--teal));
+    border-radius:99px;transition:width .55s ease,background .3s}
+  .barra>div.quente{background:linear-gradient(90deg,#d97706,var(--ambar))}
+  .barra>div.critico{background:linear-gradient(90deg,#e11d48,var(--vermelho))}
+  /* ---------- tabelas / árvore ---------- */
+  table{width:100%;border-collapse:separate;border-spacing:0;background:rgba(13,24,40,.92);
+    border:1px solid var(--borda-suave);border-radius:14px;overflow:hidden}
+  th,td{text-align:left;padding:9px 13px;border-bottom:1px solid rgba(33,52,81,.65)}
+  th{color:var(--fraco2);font-size:11px;font-weight:700;text-transform:uppercase;
+    letter-spacing:.09em;background:rgba(21,36,60,.55)}
+  tbody tr{transition:background .14s}
+  tbody tr:nth-child(even){background:rgba(255,255,255,.018)}
+  tbody tr:hover{background:rgba(45,212,191,.055)}
+  tr:last-child td{border-bottom:none}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .arvore-hardware{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;
+    margin:30px 0 4px;padding-bottom:8px;border-bottom:1px solid var(--borda-suave)}
+  .arvore-hardware .nota{margin:0}
+  .nota{color:var(--fraco);font-size:12.5px;line-height:1.65;margin-top:12px;max-width:900px}
+  .sem{color:var(--ambar)}
+  .duas{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .estado-vazio{background:rgba(16,27,45,.7);border:1px dashed #2b4264;border-radius:var(--raio);
+    padding:22px;color:var(--fraco);line-height:1.6;margin-top:14px}
+  .estado-vazio b{color:var(--texto)}
+  /* ---------- controles ---------- */
+  button.acao{background:linear-gradient(180deg,#5eead4,var(--teal));color:var(--teal-escuro);
+    border:1px solid rgba(153,246,228,.65);border-radius:11px;padding:9px 17px;
+    font-size:14px;font-weight:700;cursor:pointer;box-shadow:0 7px 18px rgba(13,148,136,.22);
+    transition:filter .15s,transform .15s,opacity .15s}
+  button.acao:hover:not(:disabled){filter:brightness(1.07)}
+  button.acao:active:not(:disabled){transform:translateY(1px)}
+  button.acao:disabled{opacity:.48;cursor:wait;box-shadow:none}
+  button.secundario{background:var(--painel2);color:var(--texto);border-color:var(--borda);
+    box-shadow:none}
+  button.perigo{background:rgba(251,113,133,.13);color:#fecdd3;border-color:rgba(251,113,133,.55);
+    box-shadow:none}
+  button.periodo.ativo{background:linear-gradient(180deg,#5eead4,var(--teal));
+    color:var(--teal-escuro);border-color:rgba(153,246,228,.65)}
+  .linha-botoes{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+  label.campo{display:block;margin:17px 0 6px;color:var(--fraco);font-size:13px;font-weight:600}
+  input[type=number],input[type=text],input[type=search],select{
+    background:#0a1526;border:1px solid var(--borda);color:var(--texto);
+    border-radius:11px;padding:10px 13px;font-size:14px;width:230px;max-width:100%;
+    transition:border-color .15s,box-shadow .15s}
+  input[type=search]{width:360px;margin-bottom:13px}
+  select{width:275px}
+  input:focus,select:focus{border-color:rgba(45,212,191,.7);
+    box-shadow:0 0 0 3px rgba(45,212,191,.13);outline:none}
+  .interruptor{display:flex;align-items:flex-start;gap:11px;margin:17px 0;cursor:pointer;
+    color:#d7e3f1;line-height:1.5;max-width:820px}
+  .interruptor input,.metricas input{width:18px;height:18px;flex:0 0 18px;
+    accent-color:var(--teal);margin-top:1px;cursor:pointer}
+  .grafico-grande{width:100%;height:160px;display:block}
+  ul.lista{margin:8px 0 8px 20px;line-height:1.8;color:var(--fraco);max-width:920px}
+  ul.lista b{color:var(--texto)}
+  a{color:var(--azul);text-underline-offset:3px}
+  .mono{font-family:"Cascadia Mono",Consolas,monospace;font-size:12.5px;color:var(--fraco);
+    word-break:break-all}
+  input[type=range]{-webkit-appearance:none;appearance:none;height:8px;border-radius:99px;
+    background:linear-gradient(90deg,#0d9488,var(--teal));cursor:pointer}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:21px;height:21px;
+    border-radius:50%;background:#ecfeff;border:3px solid #0f766e;
+    box-shadow:0 3px 10px rgba(0,0,0,.38);cursor:grab}
+  input[type=range]::-webkit-slider-thumb:active{cursor:grabbing;transform:scale(1.08)}
+  input[type=range]::-moz-range-thumb{width:17px;height:17px;border-radius:50%;
+    background:#ecfeff;border:3px solid #0f766e;box-shadow:0 3px 10px rgba(0,0,0,.38)}
+  .metricas{display:flex;flex-wrap:wrap;gap:9px 24px;margin:9px 0}
+  .metricas label{display:flex;align-items:center;gap:8px;cursor:pointer;color:#d7e3f1}
+  .fan-cartao{margin-bottom:16px}
+  .fan-linha{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px}
+  .fan-linha input[type=range]{flex:1;min-width:190px;width:auto}
+  .fan-linha input[type=number]{width:88px;text-align:right;font-variant-numeric:tabular-nums}
+  .fan-rpm{font-size:21px;font-weight:760;letter-spacing:-.02em;min-width:118px;
+    font-variant-numeric:tabular-nums}
+  .fan-aviso{background:rgba(251,191,36,.10);border:1px solid rgba(251,191,36,.5);
+    color:#fde68a;border-radius:12px;padding:11px 14px;margin:12px 0;display:none;line-height:1.55}
+  /* ---------- responsivo ---------- */
+  @media (max-width:980px){.duas{grid-template-columns:1fr}}
+  @media (max-width:760px){
+    nav{width:70px;flex-basis:70px;padding:16px 10px}
+    nav .marca,nav .sub,nav button span,nav .rodape .rodape-texto{display:none}
+    .marca-linha{justify-content:center;padding:0 0 14px}
+    nav button{justify-content:center;padding:11px 0}
+    nav .rodape{text-align:center}
+    main{padding:22px 16px 40px}
+    .grade{grid-template-columns:1fr}
+    .cartao .valor{font-size:30px}
+    table{display:block;overflow-x:auto}
+  }
+  @media (min-width:1800px){
+    body{font-size:15px}.pagina{max-width:1380px}
+    .grade{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+    .cartao .valor{font-size:38px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+  }
 </style>
 </head>
 <body>
 <nav>
-  <div class="marca">Lastro <span>Rust</span></div>
+  <div class="marca-linha">
+    <div class="marca-icone"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round"><path d="M4 17c3-1 4-8 8-8s5 7 8 8"/><path d="M4 20h16"/></svg></div>
+    <div class="marca">Lastro <span>Rust</span></div>
+  </div>
   <div class="sub">Edição Leandro · __VERSAO__</div>
-  <button data-pagina="inicio" class="ativo">Início</button>
-  <button data-pagina="temperaturas">Temperaturas</button>
-  <button data-pagina="sensores">Sensores</button>
-  <button data-pagina="fans">Fans</button>
-  <button data-pagina="overlay">Overlay</button>
-  <button data-pagina="pecas">Peças</button>
-  <button data-pagina="energia">Energia</button>
-  <button data-pagina="internet">Internet</button>
-  <button data-pagina="programas">Programas</button>
-  <button data-pagina="historico">Histórico</button>
-  <button data-pagina="config">Configurações</button>
-  <button data-pagina="sobre">Sobre<span id="menu-atualizacao" style="display:none;color:var(--teal)"> ●</span></button>
-  <div class="rodape">Modo normal sem admin.<br>Sensores, fans e overlay:<br>só no clique + UAC.</div>
+  <button data-pagina="inicio" class="ativo" title="Início"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5"/><path d="M6.5 10v9h11v-9"/></svg><span>Início</span></button>
+  <button data-pagina="temperaturas" title="Temperaturas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a2 2 0 0 1 4 0v9.3a4.5 4.5 0 1 1-4 0Z"/><path d="M12 9v7"/></svg><span>Temperaturas</span></button>
+  <button data-pagina="sensores" title="Sensores"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4"/></svg><span>Sensores</span></button>
+  <button data-pagina="fans" title="Fans"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M12 10c-1-3 .5-6 3.5-6C17 7 15 10 12 10ZM14 12c3-1 6 .5 6 3.5C17 17 14 15 14 12ZM12 14c1 3-.5 6-3.5 6C7 17 9 14 12 14ZM10 12c-3 1-6-.5-6-3.5C7 7 10 9 10 12Z"/></svg><span>Fans</span></button>
+  <button data-pagina="overlay" title="Overlay"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M7 15l3-4 2.5 2.5L15 10l2 3"/></svg><span>Overlay</span></button>
+  <button data-pagina="pecas" title="Peças"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/></svg><span>Peças</span></button>
+  <button data-pagina="energia" title="Energia"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5Z"/></svg><span>Energia</span></button>
+  <button data-pagina="internet" title="Internet"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Internet</span></button>
+  <button data-pagina="programas" title="Programas"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>Programas</span></button>
+  <button data-pagina="historico" title="Histórico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v14h16"/><path d="M7 15l4-5 3 3 5-6"/></svg><span>Histórico</span></button>
+  <button data-pagina="config" title="Configurações"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span>Configurações</span></button>
+  <button data-pagina="sobre" title="Sobre"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span>Sobre<span id="menu-atualizacao" style="display:none;color:var(--teal)"> ●</span></span></button>
+  <div class="rodape">
+    <div><span class="ponto" id="nav-sensores-ponto"></span><span class="rodape-texto">Sensores: <b id="nav-sensores-estado">desligados</b></span></div>
+    <div><span class="ponto" id="nav-atualizacao-ponto"></span><span class="rodape-texto">Atualização: <b id="nav-atualizacao-estado">—</b></span></div>
+    <div class="rodape-texto" style="margin-top:7px">Modo normal sem admin.<br>Sensores, fans e overlay:<br>só no clique + UAC.</div>
+  </div>
 </nav>
 <main>
   <div id="banner"></div>
@@ -133,15 +236,23 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <section class="pagina ativa" id="pg-inicio">
     <h1>Início</h1>
     <p class="frase" id="frase">Medindo o PC…</p>
+    <div class="estado-faixa">
+      <div class="estado-pill"><span class="ponto" id="inicio-sensores-ponto"></span>Sensores completos <b id="inicio-sensores">desligados</b></div>
+      <div class="estado-pill"><span class="ponto" id="inicio-overlay-ponto"></span>Overlay <b id="inicio-overlay">desligado</b></div>
+      <div class="estado-pill"><span class="ponto" id="inicio-fans-ponto"></span>Fans <b id="inicio-fans">sem controle ativo</b></div>
+    </div>
     <div class="grade">
       <div class="cartao"><div class="rotulo">Processador</div>
         <div class="valor" id="c-cpu">—</div><div class="detalhe" id="c-cpu-d"></div>
+        <div class="barra"><div id="c-cpu-barra"></div></div>
         <canvas id="g-cpu"></canvas></div>
       <div class="cartao"><div class="rotulo">Memória RAM</div>
         <div class="valor" id="c-ram">—</div><div class="detalhe" id="c-ram-d"></div>
+        <div class="barra"><div id="c-ram-barra"></div></div>
         <canvas id="g-ram"></canvas></div>
       <div class="cartao"><div class="rotulo">Placa de vídeo</div>
         <div class="valor" id="c-gpu">—</div><div class="detalhe" id="c-gpu-d"></div>
+        <div class="barra"><div id="c-gpu-barra"></div></div>
         <canvas id="g-gpu"></canvas></div>
       <div class="cartao"><div class="rotulo">Disco principal</div>
         <div class="valor" id="c-disco">—</div><div class="detalhe" id="c-disco-d"></div>
@@ -648,6 +759,15 @@ function desenharTudo(){
   if(ultimoHistorico) desenharHistorico(ultimoHistorico);
 }
 
+function definirBarra(id, pct){
+  const barra=$(id); if(!barra) return;
+  const valor=(pct===null||pct===undefined||!isFinite(pct))?0:Math.max(0,Math.min(100,pct));
+  barra.style.width=valor+"%";
+  barra.className = valor>=92 ? "critico" : valor>=78 ? "quente" : "";
+}
+function definirPonto(id, classe){
+  const ponto=$(id); if(ponto) ponto.className="ponto"+(classe?" "+classe:"");
+}
 let ultimoEstado=null, ultimoEstatico=null, instalados=[], ultimoHistorico=null;
 let periodoHistorico=86400;
 
@@ -700,6 +820,23 @@ window.__estado = function(e){
       : "↓ "+taxa(L.rede_down_bps);
   $("c-rede-d").textContent = "↑ "+taxa(L.rede_up_bps)+" · sessão ↓ "+
       bytes(L.sessao_down)+" ↑ "+bytes(L.sessao_up);
+  definirBarra("c-cpu-barra",L.cpu_pct);
+  definirBarra("c-ram-barra",L.ram_pct);
+  definirBarra("c-gpu-barra",G.uso_pct);
+  const sensoresAtivos=SEN.estado==="ativo";
+  const overlayInfo=SEN.overlay||{estado:"desligado"};
+  const controles=(SEN.quadro&&SEN.quadro.controles)||[];
+  const fansManuais=controles.filter(c=>c.modo==="manual"||c.failsafe).length;
+  $("inicio-sensores").textContent=sensoresAtivos?"ativos":(SEN.estado||"desligados");
+  definirPonto("inicio-sensores-ponto",sensoresAtivos?"on":SEN.estado==="erro"?"alerta":"");
+  $("inicio-overlay").textContent=overlayInfo.estado==="ativo"?"ativo":(overlayInfo.estado||"desligado");
+  definirPonto("inicio-overlay-ponto",overlayInfo.estado==="ativo"?"on":overlayInfo.estado==="erro"?"alerta":"");
+  $("inicio-fans").textContent=!sensoresAtivos?"sem controle ativo":
+    !controles.length?"nenhum controlável exposto":
+    fansManuais?fansManuais+" em manual":controles.length+" no automático";
+  definirPonto("inicio-fans-ponto",fansManuais?"alerta":controles.length?"on":"");
+  $("nav-sensores-estado").textContent=sensoresAtivos?"ativos":(SEN.estado||"desligados");
+  definirPonto("nav-sensores-ponto",sensoresAtivos?"on":SEN.estado==="erro"?"alerta":"");
   $("c-energia").textContent = kwhTexto(e.sessao_kwh);
   $("c-energia-d").textContent = reais(e.sessao_custo)+" nesta sessão (só a GPU)";
 
@@ -823,6 +960,9 @@ window.__estado = function(e){
   $("sobre-aplicar-atualizacao").style.display = pronta ? "" : "none";
   if(document.activeElement!==$("cfg-atualizacao-automatica"))
     $("cfg-atualizacao-automatica").checked = e.config.atualizacao_automatica!==false;
+  $("nav-atualizacao-estado").textContent=pronta?"versão "+ATU.versao_pronta+" pronta":
+    ATU.estado==="verificando"?"verificando…":ATU.ultima_verificacao?"em dia":"—";
+  definirPonto("nav-atualizacao-ponto",pronta?"alerta":"");
   $("cfg-pasta").textContent=e.pasta_dados;
   $("sobre-log").textContent=e.caminho_log;
 
@@ -864,7 +1004,7 @@ function mostrarInstalados(){
     esc(i.editora||"—")+'</td><td class="num">'+
     (i.tamanho_kb?bytes(i.tamanho_kb*1024):"—")+"</td><td>"+
     esc(i.data||"—")+"</td></tr>").join("") ||
-    '<tr><td colspan="5">Nada encontrado.</td></tr>';
+    '<tr><td colspan="5"><b>Nada encontrado.</b> Ajusta a busca ou atualiza a lista.</td></tr>';
 }
 $("p-busca").addEventListener("input", mostrarInstalados);
 $("p-atualizar").addEventListener("click", ()=>enviar({cmd:"atualizar-instalados"}));
@@ -982,7 +1122,7 @@ function renderSensores(SEN){
   if(!SEN.quadro){
     if(ultimoEstadoSensores!=="sem-quadro"){
       ultimoEstadoSensores="sem-quadro";
-      $("s-arvore").innerHTML = '<p class="nota">Nenhum sensor lido ainda — ative acima.</p>';
+      $("s-arvore").innerHTML = '<div class="estado-vazio"><b>Nenhum sensor lido ainda.</b><br>Ative os sensores completos acima para montar a árvore deste PC.</div>';
     }
     return;
   }
@@ -999,8 +1139,8 @@ function renderSensores(SEN){
         (sen.min===null?"—":num(sen.min,1))+"</td><td class='num'>"+
         (sen.max===null?"—":num(sen.max,1))+"</td></tr>").join("")+
       "</tbody></table>").join("");
-    return "<h2 style='margin-top:26px'>"+esc(hw.nome)+
-      ' <span class="nota">'+esc(hw.tipo)+" · "+esc(hw.id)+"</span></h2>"+grupos;
+    return '<div class="arvore-hardware"><h2 style="margin:0">'+esc(hw.nome)+
+      '</h2><span class="nota">'+esc(hw.tipo)+" · "+esc(hw.id)+"</span></div>"+grupos;
   }).join("");
 }
 $("s-ativar").addEventListener("click", ()=>enviar({cmd:"ativar-sensores"}));
@@ -1079,8 +1219,8 @@ function renderFans(SEN, CFG){
     fansIdsAtuais=assinatura;
     fansDom={};
     if(!ativo){
-      $("f-lista").innerHTML = '<p class="nota">Sensores completos desligados — '+
-        'nenhum fan é lido nem comandado neste estado.</p>';
+      $("f-lista").innerHTML = '<div class="estado-vazio"><b>Sensores completos desligados.</b><br>'+
+        'Nenhum fan é lido nem comandado neste estado.</div>';
       return;
     }
     if(!controles.length){

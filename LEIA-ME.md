@@ -1,4 +1,4 @@
-# Lastro Rust 0.5.0 — Edição Leandro
+# Lastro Rust 0.5.1 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,15 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.5.1
+
+- **Layout modernizado:** navegação com ícones e estado de sensores/atualização
+  no rodapé, Início como painel com medidores de CPU/RAM/GPU e faixa de estado
+  (sensores, overlay e fans de relance), cartões/tabelas/sliders num sistema
+  visual só, janela estreita com menu colapsado e tela 4K com escala maior.
+  Nenhuma função mudou; a atualização de 1 segundo continua mexendo só nos
+  valores, sem redesenhar a página.
 
 ## Modos
 

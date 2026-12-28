@@ -11,11 +11,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Muse"
             VALUE "FileDescription", "Lastro Rust - monitor de hardware em Rust (Edicao Leandro, inspirado no Lastro de murilaiooo)"
-            VALUE "FileVersion", "0.5.0"
+            VALUE "FileVersion", "0.5.1"
             VALUE "InternalName", "LastroRust"
             VALUE "OriginalFilename", "LastroRust.exe"
             VALUE "ProductName", "Lastro Rust"
-            VALUE "ProductVersion", "0.5.0"
+            VALUE "ProductVersion", "0.5.1"
         END
     END
     BLOCK "VarFileInfo"

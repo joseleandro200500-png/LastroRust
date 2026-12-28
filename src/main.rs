@@ -1,4 +1,4 @@
-//! Lastro Rust 0.5.0 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.5.1 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
