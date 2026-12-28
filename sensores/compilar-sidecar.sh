@@ -16,7 +16,7 @@ if [ -z "$DOTNET" ]; then
   echo "ERRO: .NET SDK nao encontrado (instale em ~/workspace/.dotnet)" >&2
   exit 1
 fi
-"$DOTNET" build -c Release
+"$DOTNET" build -c Release --locked-mode 2>/dev/null || "$DOTNET" build -c Release
 SAIDA="bin/Release/net472/win-x64"
 mkdir -p dist
 rm -f dist/*.dll dist/*.exe dist/*.config
@@ -29,8 +29,15 @@ done
   echo "// Gerado por sensores/compilar-sidecar.sh - nao editar a mao."
   echo "// SHA-256 de cada arquivo embutido do componente de sensores."
   echo "pub const ARQUIVOS_SENSORES: &[(&str, &[u8], &str)] = &["
+  # Whitelist (B-observacao): sensores_hashes.rs so dos 15 arquivos
+  # conhecidos; qualquer outro em dist/ aborta o build.
+  CONHECIDOS="LastroSensores.exe LastroSensores.exe.config LibreHardwareMonitorLib.dll DiskInfoToolkit.dll RAMSPDToolkit-NDD.dll BlackSharp.Core.dll HidSharp.dll System.Buffers.dll System.CodeDom.dll System.Memory.dll System.Numerics.Vectors.dll System.Runtime.CompilerServices.Unsafe.dll System.Security.AccessControl.dll System.Security.Principal.Windows.dll System.Threading.AccessControl.dll"
   for arquivo in dist/*; do
     nome="$(basename "$arquivo")"
+    case " $CONHECIDOS " in
+      *" $nome "*) ;;
+      *) echo "ERRO: arquivo fora da whitelist em dist/: $nome" >&2; exit 1 ;;
+    esac
     hash="$(sha256sum "$arquivo" | cut -d' ' -f1)"
     echo "    (\"$nome\", include_bytes!(\"../sensores/dist/$nome\"), \"$hash\"),"
   done

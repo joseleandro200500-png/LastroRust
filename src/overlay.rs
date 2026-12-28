@@ -258,9 +258,21 @@ fn numero_csv(texto: &str) -> Option<f64> {
     }
 }
 
-/// FrameTime sã: entre 0,01 ms e 1000 ms (1 a 100.000 FPS).
+/// FrameTime sã: entre 0,01 ms e 10.000 ms (0.9.1). O teto antigo
+/// de 1000 ms descartava justamente o freeze de 2 s: FPS/1%/0,1%
+/// low e a captura inflavam no pior stutter. Acima de 10 s é lixo
+/// de medição (ou jogo pausado/minimizado) e continua descartado —
+/// mas contado em `descartados`, nunca some em silêncio.
+pub const FRAME_MS_MAX: f64 = 10_000.0;
+/// Acima disso o quadro é um freeze marcado nas estatísticas/CSV.
+pub const FREEZE_MS: f64 = 1000.0;
+
 pub fn frame_ms_valido(valor: f64) -> bool {
-    valor.is_finite() && (0.01..=1000.0).contains(&valor)
+    valor.is_finite() && (0.01..=FRAME_MS_MAX).contains(&valor)
+}
+
+pub fn eh_freeze(frame_ms: f64) -> bool {
+    frame_ms_valido(frame_ms) && frame_ms > FREEZE_MS
 }
 
 impl CabecalhoPresentMon {
@@ -318,6 +330,13 @@ pub struct EstatisticasQuadros {
     pub low_1_fps: f64,
     /// FPS médio do pior 0,1% dos quadros.
     pub low_01_fps: f64,
+    /// Quadros acima de FREEZE_MS incluídos na estatística.
+    #[serde(default)]
+    pub freezes: usize,
+    /// Quadros descartados por sanidade (>10 s ou inválidos).
+    /// Exibido junto do resultado; descarte nunca é silencioso.
+    #[serde(default)]
+    pub descartados: usize,
 }
 
 /// Low percentual: média dos piores `fracao` frametimes convertida
@@ -346,6 +365,8 @@ pub fn estatisticas_frame_ms(frame_ms: &[f64]) -> Option<EstatisticasQuadros> {
     if validos.is_empty() {
         return None;
     }
+    let descartados = frame_ms.len() - validos.len();
+    let freezes = validos.iter().filter(|v| eh_freeze(**v)).count();
     let soma: f64 = validos.iter().sum();
     let media = soma / validos.len() as f64;
     let mut desc = validos.clone();
@@ -357,6 +378,8 @@ pub fn estatisticas_frame_ms(frame_ms: &[f64]) -> Option<EstatisticasQuadros> {
         frametime_max_ms: desc[0],
         low_1_fps: low_fps(&desc, 0.01),
         low_01_fps: low_fps(&desc, 0.001),
+        freezes,
+        descartados,
     })
 }
 
@@ -365,6 +388,7 @@ pub fn estatisticas_frame_ms(frame_ms: &[f64]) -> Option<EstatisticasQuadros> {
 #[derive(Debug, Clone, Default)]
 pub struct JanelaQuadros {
     quadros: VecDeque<(u64, f64)>,
+    descartados: usize,
 }
 
 impl JanelaQuadros {
@@ -374,6 +398,7 @@ impl JanelaQuadros {
 
     pub fn registrar(&mut self, chegada_ms: u64, frame_ms: f64) {
         if !frame_ms_valido(frame_ms) {
+            self.descartados = self.descartados.saturating_add(1);
             return;
         }
         self.quadros.push_back((chegada_ms, frame_ms));
@@ -396,6 +421,12 @@ impl JanelaQuadros {
 
     pub fn limpar(&mut self) {
         self.quadros.clear();
+        self.descartados = 0;
+    }
+
+    /// Quadros recusados por sanidade desde a criação/limpeza.
+    pub fn descartados(&self) -> usize {
+        self.descartados
     }
 
     pub fn quantidade(&self) -> usize {
@@ -408,7 +439,10 @@ impl JanelaQuadros {
 
     pub fn estatisticas(&self) -> Option<EstatisticasQuadros> {
         let valores: Vec<f64> = self.quadros.iter().map(|(_, f)| *f).collect();
-        estatisticas_frame_ms(&valores)
+        estatisticas_frame_ms(&valores).map(|mut stats| {
+            stats.descartados = self.descartados;
+            stats
+        })
     }
 
     /// Últimos `maximo` frametimes para o gráfico.
@@ -426,8 +460,15 @@ impl JanelaQuadros {
 // Filtro de processo / jogo
 // ---------------------------------------------------------------------
 
-/// Processos do sistema/interface que nunca são "o jogo".
+/// Processos que nunca são "o jogo" (0.9.1: lista bem maior).
+/// Sistema/interface, navegadores (vídeo no Chrome ligava o
+/// overlay), Discord/OBS/players, comunicação, launchers/lojas e
+/// ferramentas de trabalho. "Só com jogo" = primeiro plano
+/// apresentando quadros E fora desta lista; a checagem de janela
+/// fullscreen/borderless (`janela_cobre_monitor`) é a barreira
+/// extra para quem ligar o modo exigente.
 pub const NAO_E_JOGO: &[&str] = &[
+    // Sistema/interface do Windows
     "dwm.exe",
     "explorer.exe",
     "lastrorust.exe",
@@ -454,6 +495,86 @@ pub const NAO_E_JOGO: &[&str] = &[
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
+    "taskmgr.exe",
+    "mmc.exe",
+    "rundll32.exe",
+    "dllhost.exe",
+    "backgroundtaskhost.exe",
+    "smartscreen.exe",
+    "securityhealthservice.exe",
+    "msmpeng.exe",
+    // Navegadores
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "vivaldi.exe",
+    "arc.exe",
+    "waterfox.exe",
+    "librewolf.exe",
+    "tor.exe",
+    "iexplore.exe",
+    "yandex.exe",
+    "whale.exe",
+    // Comunicação / streaming / gravação
+    "discord.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "obs.exe",
+    "streamlabs obs.exe",
+    "xsplit.core.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "slack.exe",
+    "telegram.exe",
+    "whatsapp.exe",
+    "zoom.exe",
+    "skype.exe",
+    "signal.exe",
+    // Players de vídeo/música
+    "vlc.exe",
+    "mpv.exe",
+    "potplayermini64.exe",
+    "potplayer64.exe",
+    "mpc-hc.exe",
+    "mpc-hc64.exe",
+    "mpc-be.exe",
+    "mpc-be64.exe",
+    "wmplayer.exe",
+    "spotify.exe",
+    "itunes.exe",
+    "musicbee.exe",
+    "foobar2000.exe",
+    // Launchers/lojas (o jogo em si é outro processo)
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "battle.net.exe",
+    "origin.exe",
+    "eadesktop.exe",
+    "ubisoftconnect.exe",
+    "upc.exe",
+    "galaxyclient.exe",
+    "riotclientservices.exe",
+    "leagueclient.exe",
+    "leagueclientux.exe",
+    "rockstargameslauncher.exe",
+    "playgtav.exe",
+    // Trabalho/edição
+    "code.exe",
+    "devenv.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "notepad.exe",
+    "notepad++.exe",
+    "photoshop.exe",
+    "premiere pro.exe",
+    "afterfx.exe",
+    "blender.exe",
 ];
 
 pub fn eh_candidato_jogo(nome: &str) -> bool {
@@ -461,12 +582,66 @@ pub fn eh_candidato_jogo(nome: &str) -> bool {
     !minusculo.is_empty()
         && minusculo.ends_with(".exe")
         && !NAO_E_JOGO.contains(&minusculo.as_str())
+        // Ajudantes embutidos (CEF/Electron) de qualquer programa.
+        && !minusculo.ends_with("webhelper.exe")
+        && !minusculo.contains("crashpad")
+        && !minusculo.contains("crashhandler")
+}
+
+/// Identidade completa do processo-alvo: PID sozinho é reusado
+/// pelo Windows; nome + hora de criação fecham a identidade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentidadeProcesso {
+    pub pid: u32,
+    pub nome: String,
+    /// Hora de criação (unix ms) quando conhecida.
+    pub criacao_unix_ms: Option<u64>,
+}
+
+impl IdentidadeProcesso {
+    pub fn nova(pid: u32, nome: &str, criacao_unix_ms: Option<u64>) -> Self {
+        IdentidadeProcesso {
+            pid,
+            nome: nome.trim().to_ascii_lowercase(),
+            criacao_unix_ms,
+        }
+    }
+
+    /// Mesmo processo? PID e nome iguais e, quando os dois lados
+    /// conhecem a criação, ela também igual (PID reusado por outro
+    /// processo com o mesmo nome não passa).
+    pub fn mesma(&self, outra: &IdentidadeProcesso) -> bool {
+        self.pid == outra.pid
+            && self.nome == outra.nome
+            && match (self.criacao_unix_ms, outra.criacao_unix_ms) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+/// A janela cobre o monitor inteiro (fullscreen ou borderless)?
+/// Tolerância de poucos pixels para bordas/DPI. Lógica pura: quem
+/// chama lê os retângulos no Windows.
+pub fn janela_cobre_monitor(
+    janela: (i32, i32, i32, i32), // esquerda, topo, direita, baixo
+    monitor: (i32, i32, i32, i32),
+) -> bool {
+    const TOLERANCIA: i32 = 4;
+    janela.0 <= monitor.0 + TOLERANCIA
+        && janela.1 <= monitor.1 + TOLERANCIA
+        && janela.2 >= monitor.2 - TOLERANCIA
+        && janela.3 >= monitor.3 - TOLERANCIA
+        && janela.2 > janela.0
+        && janela.3 > janela.1
 }
 
 /// Escolhe o processo-alvo do overlay.
 ///
 /// - Se o processo em primeiro plano está apresentando quadros
-///   (frame recente) e é candidato, ele é o alvo.
+///   (frame recente) e é candidato, ele é o alvo. O casamento é
+///   PID **e nome** (0.9.1): PID reusado por outro processo não
+///   herda os quadros do anterior.
 /// - Com `so_jogo`, sem jogo em primeiro plano não há alvo
 ///   (overlay some).
 /// - Sem `so_jogo`, cai para o candidato que apresentou por
@@ -480,9 +655,11 @@ pub fn escolher_alvo(
     let recente = |chegada: u64| agora_ms.saturating_sub(chegada) <= 2000;
     if let Some((pid, nome)) = primeiro_plano {
         if eh_candidato_jogo(nome)
-            && recentes
-                .iter()
-                .any(|(p, _, chegada)| *p == pid && recente(*chegada))
+            && recentes.iter().any(|(p, n, chegada)| {
+                *p == pid
+                    && n.eq_ignore_ascii_case(nome.trim())
+                    && recente(*chegada)
+            })
         {
             return Some((pid, nome.to_string()));
         }
@@ -499,6 +676,32 @@ pub fn escolher_alvo(
         .map(|(pid, nome, _)| (*pid, nome.clone()))
 }
 
+/// Versão exigente para "só com jogo": além de apresentar quadros
+/// fora da lista de exclusão, a janela em primeiro plano precisa
+/// cobrir o monitor (fullscreen/borderless) e a identidade
+/// (PID+nome+criação) precisa casar com quem apresentou.
+/// `fullscreen` é None quando não deu para medir — aí recusa
+/// (fail-closed) em vez de chutar.
+pub fn escolher_alvo_exigente(
+    primeiro_plano: Option<(&IdentidadeProcesso, Option<bool>)>,
+    recentes: &[(IdentidadeProcesso, u64)],
+    agora_ms: u64,
+) -> Option<(u32, String)> {
+    let (frente, fullscreen) = primeiro_plano?;
+    if fullscreen != Some(true) || !eh_candidato_jogo(&frente.nome) {
+        return None;
+    }
+    let apresentou = recentes.iter().any(|(identidade, chegada)| {
+        identidade.mesma(frente)
+            && agora_ms.saturating_sub(*chegada) <= 2000
+    });
+    if apresentou {
+        Some((frente.pid, frente.nome.clone()))
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------
 // Captura de sessão
 // ---------------------------------------------------------------------
@@ -508,12 +711,18 @@ pub struct ResultadoCaptura {
     pub aplicativo: String,
     pub duracao_seg: f64,
     pub estatisticas: EstatisticasQuadros,
+    /// Quadros recusados por sanidade durante a captura (também
+    /// dentro de estatisticas.descartados; repetido aqui para a
+    /// tela mostrar mesmo se a estatística mudar de forma).
+    #[serde(default)]
+    pub descartados: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Captura {
     pub aplicativo: String,
     pub quadros: Vec<(f64, f64, Option<f64>)>, // (tempo rel. ms, frame ms, exibido ms)
+    pub descartados: usize,
     inicio_ms: Option<u64>,
 }
 
@@ -522,6 +731,7 @@ impl Captura {
         Captura {
             aplicativo: aplicativo.to_string(),
             quadros: Vec::new(),
+            descartados: 0,
             inicio_ms: Some(agora_ms),
         }
     }
@@ -535,6 +745,8 @@ impl Captura {
             return;
         };
         if !frame_ms_valido(frame_ms) || self.quadros.len() >= MAX_QUADROS_CAPTURA {
+            // Descarte contado e exibido no resultado (0.9.1).
+            self.descartados = self.descartados.saturating_add(1);
             return;
         }
         self.quadros.push((
@@ -551,25 +763,36 @@ impl Captura {
     pub fn parar(&mut self, agora_ms: u64) -> Option<ResultadoCaptura> {
         let inicio = self.inicio_ms.take()?;
         let valores: Vec<f64> = self.quadros.iter().map(|(_, f, _)| *f).collect();
+        let mut estatisticas = estatisticas_frame_ms(&valores)?;
+        estatisticas.descartados = self.descartados;
         Some(ResultadoCaptura {
             aplicativo: self.aplicativo.clone(),
             duracao_seg: agora_ms.saturating_sub(inicio) as f64 / 1000.0,
-            estatisticas: estatisticas_frame_ms(&valores)?,
+            estatisticas,
+            descartados: self.descartados,
         })
     }
 
     /// CSV pt-BR da captura (separador ; e decimal com vírgula).
     pub fn csv(&self) -> String {
-        let mut saida = String::from("tempo_ms;frametime_ms;fps;exibido_ms\n");
+        let mut saida =
+            String::from("tempo_ms;frametime_ms;fps;exibido_ms;freeze\n");
         for (tempo, frame, exibido) in &self.quadros {
             saida.push_str(&format!(
-                "{};{};{};{}\n",
+                "{};{};{};{};{}\n",
                 crate::formatar_numero(*tempo, 1),
                 crate::formatar_numero(*frame, 3),
                 crate::formatar_numero(1000.0 / frame, 1),
                 exibido
                     .map(|v| crate::formatar_numero(v, 3))
                     .unwrap_or_default(),
+                if eh_freeze(*frame) { 1 } else { 0 },
+            ));
+        }
+        if self.descartados > 0 {
+            saida.push_str(&format!(
+                "# quadros descartados por sanidade (>10 s ou inválidos): {}\n",
+                self.descartados
             ));
         }
         saida
@@ -719,13 +942,15 @@ mod testes {
         captura.registrar(1010, 20.0, None);
         captura.registrar(1030, 99999.0, None); // inválido, fora
         let csv = captura.csv();
-        assert!(csv.starts_with("tempo_ms;frametime_ms;fps;exibido_ms\n"));
+        assert!(csv.starts_with("tempo_ms;frametime_ms;fps;exibido_ms;freeze\n"));
         assert!(csv.contains("0,0;10,000;100,0;10,000"));
         assert!(csv.contains("10,0;20,000;50,0;"));
         let resultado = captura.parar(2000).unwrap();
         assert_eq!(resultado.aplicativo, "Jogo.exe");
         assert!((resultado.duracao_seg - 1.0).abs() < 1e-9);
         assert_eq!(resultado.estatisticas.quadros, 2);
+        assert_eq!(resultado.descartados, 1);
+        assert_eq!(resultado.estatisticas.descartados, 1);
         assert!((resultado.estatisticas.fps_medio - 1000.0 / 15.0).abs() < 1e-9);
         assert!(!captura.ativa());
     }
@@ -751,5 +976,95 @@ mod testes {
         assert_eq!(atalho_teclas("Ctrl+Shift+F11"), Some((0x6, 0x7A)));
         assert_eq!(atalho_teclas("F1"), None);
         assert_eq!(ConfigOverlay::default().escala(), 1.0);
+    }
+
+    #[test]
+    fn freeze_entra_na_estatistica_e_no_csv() {
+        // 999 quadros a 10 ms + freeze de 2 s: o pior quadro NÃO
+        // some mais dos lows (era o furo do teto de 1000 ms).
+        let mut valores = vec![10.0; 999];
+        valores.push(2000.0);
+        let stats = estatisticas_frame_ms(&valores).unwrap();
+        assert_eq!(stats.quadros, 1000);
+        assert_eq!(stats.freezes, 1);
+        assert_eq!(stats.frametime_max_ms, 2000.0);
+        // Pior 0,1% = 1 quadro: o freeze (0,5 FPS).
+        assert!((stats.low_01_fps - 0.5).abs() < 1e-9);
+        // Pior 1% = 10 quadros (2000 + 9x10) -> média 209 ms.
+        assert!((stats.low_1_fps - 1000.0 / 209.0).abs() < 1e-9);
+        // Acima de 10 s continua fora, mas contado.
+        let com_lixo = estatisticas_frame_ms(&[10.0, 20_000.0, f64::NAN]).unwrap();
+        assert_eq!(com_lixo.quadros, 1);
+        assert_eq!(com_lixo.descartados, 2);
+        // Captura marca freeze na linha do CSV.
+        let mut captura = Captura::iniciar("Jogo.exe", 0);
+        captura.registrar(0, 16.7, None);
+        captura.registrar(2017, 2000.0, None);
+        let csv = captura.csv();
+        assert!(csv.contains("2.000,000;0,5;;1"), "csv={csv}");
+        let resultado = captura.parar(3000).unwrap();
+        assert_eq!(resultado.estatisticas.freezes, 1);
+        assert_eq!(resultado.estatisticas.frametime_max_ms, 2000.0);
+        // Janela móvel também conta descarte.
+        let mut janela = JanelaQuadros::nova();
+        janela.registrar(0, 2000.0);
+        janela.registrar(10, 99_999.0);
+        assert_eq!(janela.quantidade(), 1);
+        assert_eq!(janela.descartados(), 1);
+        assert_eq!(janela.estatisticas().unwrap().descartados, 1);
+    }
+
+    #[test]
+    fn so_jogo_exclui_navegador_discord_obs_player() {
+        for nome in [
+            "chrome.exe", "msedge.exe", "firefox.exe", "discord.exe",
+            "obs64.exe", "vlc.exe", "mpv.exe", "spotify.exe",
+            "steam.exe", "steamwebhelper.exe", "code.exe",
+            "meuappwebhelper.exe", "jogo-crashpad-handler.exe",
+        ] {
+            assert!(!eh_candidato_jogo(nome), "{nome} não é jogo");
+        }
+        assert!(eh_candidato_jogo("PathOfExile2.exe"));
+        // Chrome com vídeo em primeiro plano apresentando: sem alvo.
+        let recentes = vec![(777u32, "chrome.exe".to_string(), 9_900u64)];
+        assert_eq!(
+            escolher_alvo(Some((777, "chrome.exe")), &recentes, 10_000, true),
+            None
+        );
+        // PID reusado: mesmo PID, nome diferente -> não herda quadro.
+        let recentes = vec![(4242u32, "JogoAntigo.exe".to_string(), 9_900u64)];
+        assert_eq!(
+            escolher_alvo(Some((4242, "OutroJogo.exe")), &recentes, 10_000, true),
+            None
+        );
+    }
+
+    #[test]
+    fn alvo_exigente_fullscreen_e_identidade() {
+        assert!(janela_cobre_monitor((0, 0, 3840, 2160), (0, 0, 3840, 2160)));
+        assert!(janela_cobre_monitor((-2, -2, 3842, 2162), (0, 0, 3840, 2160)));
+        assert!(!janela_cobre_monitor((100, 100, 1920, 1080), (0, 0, 3840, 2160)));
+        let frente = IdentidadeProcesso::nova(4242, "Jogo.exe", Some(1_000));
+        let recentes = vec![(frente.clone(), 9_900u64)];
+        assert_eq!(
+            escolher_alvo_exigente(Some((&frente, Some(true))), &recentes, 10_000),
+            Some((4242, "jogo.exe".to_string()))
+        );
+        // Janela comum (não cobre o monitor): recusa.
+        assert_eq!(
+            escolher_alvo_exigente(Some((&frente, Some(false))), &recentes, 10_000),
+            None
+        );
+        // Sem medir fullscreen: fail-closed.
+        assert_eq!(
+            escolher_alvo_exigente(Some((&frente, None)), &recentes, 10_000),
+            None
+        );
+        // PID reusado com outra hora de criação: recusa.
+        let reusado = IdentidadeProcesso::nova(4242, "Jogo.exe", Some(5_000));
+        assert_eq!(
+            escolher_alvo_exigente(Some((&reusado, Some(true))), &recentes, 10_000),
+            None
+        );
     }
 }

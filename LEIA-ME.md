@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.0 — Edição Leandro
+# Lastro Rust 0.9.1 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,46 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.1 — correções da inspeção externa (sem função nova)
+
+- **Crédito:** esta versão aplica o relatório de inspeção estática e o
+  plano de correção produzidos pelos agentes do Leandro sobre a 0.9.0
+  (bloqueantes B1–B9, regra fail-closed: sem leitura/faixa/hash/origem
+  conhecida, não escreve, não executa, não anuncia sucesso).
+- **B1** componente elevado extraído em pasta nova por sessão com ACL
+  restrita, sem reparse point, whitelist, arquivos travados e hash
+  reconferido antes do UAC; PresentMon reconferido ao ligar o overlay
+  e conferido pelo próprio componente; PawnIO idem.
+- **B2** atualização reconfere hash/tamanho/versão do executável ao
+  aplicar, asset amarrado a este repositório/tag/versão, tag beta e
+  downgrade recusados. O `.sha256` vem da mesma release: prova
+  integridade contra corrupção, **não autenticidade** — enquanto a
+  chave pública Ed25519 não estiver embutida, a atualização confia na
+  conta do GitHub que publica a release. O verificador de manifesto
+  assinado já está no programa e passa a ser obrigatório quando a
+  chave pública for embutida (chave privada fora do GitHub, gerada no
+  PC do dono com `publicar-release.ps1 -GerarChave`).
+- **B3** instalador/desinstalador/rollback transacionais: falha no meio
+  restaura a versão anterior, desinstalação só apaga arquivos
+  conhecidos e confirma antes de anunciar sucesso.
+- **B4** IPC com origem + nonce de sessão, CSP, navegação só interna,
+  confirmação nativa nos comandos críticos, limite de tamanho/taxa.
+- **B5/B6** piso/failsafe/restauração de fans impostos no componente
+  elevado e no tuning GPU; sem temperatura não aplica curva, faixa
+  desconhecida desabilita o controle, reset restaura inclusive o
+  limite de temperatura, leitura de volta honesta, DLLs NVIDIA só do
+  System32, NVAPI/NVML casados pela mesma GPU (PCI).
+- **B7/B8** overlay sem loop de CPU no paint, freeze entra nos lows,
+  "só com jogo" exige tela cheia/sem bordas + identidade do processo,
+  atalhos só com overlay ativo; sessão de sensores com teto de 90 s
+  mesmo sem o componente se apresentar.
+- **B9** documentação/licenças atualizadas (`LICENSE` Apache-2.0,
+  textos em `licencas/`, crates em `THIRD-PARTY-RUST.md`), versão dos
+  executáveis gerada da fonte única (`Cargo.toml`).
+- **Portão de release:** a 0.9.1 só vira release depois da reinspeção
+  externa item a item e do teste manual nos dois PCs (RTX 5060 e Dell
+  Inspiron 3583). Até lá, entregável é para teste/reinspeção.
 
 ## Novidades da 0.9.0
 
@@ -284,7 +324,7 @@ bytes/linhas na janela, para a falha nunca ficar muda no log.
 
 - `LastroRust.exe` — portátil (embute o componente elevado, o
   PresentMon oficial e o instalador oficial do PawnIO; extrai com
-  hash conferido para `%LOCALAPPDATA%\LastroRust\sensores\0.4.0\`
+  hash conferido para pasta nova por sessão em `%LOCALAPPDATA%\LastroRust\sensores\sessao-<aleatório>\`
   só ao ativar sensores ou overlay).
 - `LastroRust-Instalador.exe` — instalador completo sem admin:
   `%LOCALAPPDATA%\Programs\LastroRust`, atalhos, entrada em
@@ -323,7 +363,7 @@ roda em qualquer PC Windows 64 bits moderno.
   (poda/agregação/CSV), energia/custo, alertas, formatação pt-BR.
 - `src/coleta.rs` — coleta sem admin atrás de `cfg(windows)`:
   GetSystemTimes, GlobalMemoryStatusEx, NVML dinâmica,
-  GetIfTable2, Toolhelp/GetProcessTimes, registro somente leitura.
+  GetIfTable2, Toolhelp/GetProcessTimes; registro somente leitura, exceto a exceção declarada do autostart opt-in (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LastroRust`, só no clique em Configurações, removido ao desligar).
 - `src/sensores.rs` — componente elevado: validação do quadro
   JSON (inclui controles de fan) e dos lotes de quadros, seleção
   de temperatura/potência/clock da CPU, piso/failsafe/casamento

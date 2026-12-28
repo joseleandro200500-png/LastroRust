@@ -44,15 +44,52 @@ pub enum Veredito {
     Desconhecido,
 }
 
+/// Normaliza fabricante/modelo para comparação exata: minúsculas,
+/// só letras/números/espaço, espaços colapsados.
+pub fn normalizar_nome(texto: &str) -> String {
+    let mut saida = String::with_capacity(texto.len());
+    let mut ultimo_espaco = true;
+    for c in texto.chars() {
+        if c.is_alphanumeric() {
+            for minuscula in c.to_lowercase() {
+                saida.push(minuscula);
+            }
+            ultimo_espaco = false;
+        } else if !ultimo_espaco {
+            saida.push(' ');
+            ultimo_espaco = true;
+        }
+    }
+    saida.trim().to_string()
+}
+
+/// Veredito exige fabricante Dell E modelo exato normalizado
+/// (0.9.1). Substring não basta: "Inspiron 7348X" de outro
+/// fabricante, ou modelo que apenas contém o nome conhecido, é
+/// SemConfig — este veredito nunca pode virar porteira de escrita
+/// por semelhança.
 pub fn veredito(fabricante: Option<&str>, modelo: Option<&str>) -> Veredito {
-    let Some(modelo) = modelo.map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty())
-    else {
+    let modelo = modelo.map(normalizar_nome).filter(|m| !m.is_empty());
+    let Some(modelo) = modelo else {
         return Veredito::Desconhecido;
     };
-    let _ = fabricante;
-    if MODELOS_COM_CONFIG_CONHECIDA
-        .iter()
-        .any(|conhecido| modelo.contains(conhecido))
+    // SMBIOS às vezes traz "Dell Inspiron 7348" no campo modelo.
+    let modelo = modelo
+        .strip_prefix("dell ")
+        .unwrap_or(&modelo)
+        .to_string();
+    let fabricante_dell = fabricante
+        .map(normalizar_nome)
+        .map(|f| {
+            f == "dell"
+                || f.starts_with("dell ")
+                || f.contains(" dell ")
+        })
+        .unwrap_or(false);
+    if fabricante_dell
+        && MODELOS_COM_CONFIG_CONHECIDA
+            .iter()
+            .any(|conhecido| modelo == *conhecido)
     {
         Veredito::ConfigConhecida
     } else {
@@ -99,7 +136,25 @@ pub fn curva_validada(pontos: Vec<PontoCurva>) -> Vec<PontoCurva> {
     if limpos.len() < 2 {
         return curva_padrao();
     }
-    limpos.truncate(8);
+    // Reduz para 8 pontos removendo o ponto interno mais
+    // redundante (menor distância de temperatura aos vizinhos),
+    // NUNCA o primeiro nem o último: o topo térmico (maior
+    // temperatura, maior percentual) jamais é descartado (0.9.1;
+    // o truncate(8) antigo jogava fora justamente ele).
+    while limpos.len() > 8 {
+        let mut remover = 1usize;
+        let mut menor_distancia = f64::INFINITY;
+        for i in 1..limpos.len() - 1 {
+            let distancia =
+                (limpos[i].temp_c - limpos[i - 1].temp_c).abs()
+                    + (limpos[i + 1].temp_c - limpos[i].temp_c).abs();
+            if distancia < menor_distancia {
+                menor_distancia = distancia;
+                remover = i;
+            }
+        }
+        limpos.remove(remover);
+    }
     // Monotônica: percentual nunca desce quando a temperatura sobe.
     for i in 1..limpos.len() {
         if limpos[i].percentual < limpos[i - 1].percentual {
@@ -255,5 +310,59 @@ mod testes {
         .validada();
         assert_eq!(ruim.modo, "leitura");
         assert_eq!(ruim.percentual_manual, 60.0);
+    }
+
+    #[test]
+    fn veredito_exige_fabricante_e_modelo_exato() {
+        // Dell + modelo exato (com ruído de caixa/pontuação).
+        assert_eq!(
+            veredito(Some("Dell Inc."), Some("Inspiron 7348")),
+            Veredito::ConfigConhecida
+        );
+        assert_eq!(
+            veredito(Some("DELL"), Some("dell  inspiron-7348")),
+            Veredito::ConfigConhecida
+        );
+        // Outro fabricante com o mesmo nome de modelo: não.
+        assert_eq!(
+            veredito(Some("Positivo"), Some("Inspiron 7348")),
+            Veredito::SemConfig
+        );
+        // Sem fabricante não dá para afirmar: não.
+        assert_eq!(
+            veredito(None, Some("Inspiron 7348")),
+            Veredito::SemConfig
+        );
+        // Substring/variação do modelo: não (era o furo antigo).
+        assert_eq!(
+            veredito(Some("Dell Inc."), Some("Inspiron 7348X")),
+            Veredito::SemConfig
+        );
+        assert_eq!(
+            veredito(Some("Dell Inc."), Some("Inspiron 15 7348")),
+            Veredito::SemConfig
+        );
+        assert_eq!(veredito(Some("Dell Inc."), Some("  ")), Veredito::Desconhecido);
+    }
+
+    #[test]
+    fn curva_longa_preserva_topo_termico() {
+        let pontos: Vec<PontoCurva> = (0..12)
+            .map(|i| PontoCurva {
+                temp_c: 40.0 + i as f64 * 5.0,
+                percentual: 20.0 + i as f64 * 7.0,
+            })
+            .collect();
+        let curva = curva_validada(pontos);
+        assert_eq!(curva.len(), 8);
+        // Topo (95 °C, maior percentual) continua lá.
+        let topo = curva.last().unwrap();
+        assert_eq!(topo.temp_c, 95.0);
+        assert_eq!(topo.percentual, 97.0);
+        assert_eq!(curva.first().unwrap().temp_c, 40.0);
+        assert!(curva
+            .windows(2)
+            .all(|p| p[1].temp_c > p[0].temp_c
+                && p[1].percentual >= p[0].percentual));
     }
 }

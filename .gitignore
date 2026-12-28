@@ -5,3 +5,12 @@ sensores/bin/
 sensores/obj/
 *.pdb
 *.old
+dados.json
+dados.json.*
+log.txt
+log.txt.*
+historico.jsonl
+*.csv
+manifesto.txt
+manifesto.txt.sig
+*.sha256

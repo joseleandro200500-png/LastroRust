@@ -1,4 +1,4 @@
-//! Lastro Rust 0.9.0 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.9.1 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
@@ -91,6 +91,9 @@ struct App {
     atualizacao: core::atualizacao::EstadoCompartilhado,
     verificar_agora: Arc<std::sync::atomic::AtomicBool>,
     recado_atualizacao: Option<String>,
+    /// Nonce IPC da sessão (0.9.1): gerado no Rust, injetado na
+    /// página; comando sem ele é ignorado e registrado.
+    nonce_ipc: String,
     ultimo_estado: Option<String>,
     ultimo_estatico: Option<String>,
     ultimos_instalados: Option<String>,
@@ -137,6 +140,7 @@ fn aplicar_liquid_glass(janela: &Window, ligado: bool) {
     aplicar(33, 2, "cantos arredondados"); // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
 }
 
+/// Threads de longa duração (coleta, atualização, tuning).
 #[cfg(windows)]
 fn lancar_thread(nome: &str, trabalho: impl FnOnce() + Send + 'static) {
     let resultado = std::thread::Builder::new()
@@ -146,6 +150,170 @@ fn lancar_thread(nome: &str, trabalho: impl FnOnce() + Send + 'static) {
     if let Err(erro) = resultado {
         core::log(&format!("falha ao criar thread {nome}: {erro}"));
     }
+}
+
+/// Pool limitado para trabalhos curtos vindos do IPC (0.9.1):
+/// 4 trabalhadores fixos e fila de 32, em vez de thread nova de
+/// 16 MB por chamada da página. Fila cheia descarta com log —
+/// a página não consegue esgotar threads/memória do processo.
+#[cfg(windows)]
+fn enfileirar_trabalho(nome: &'static str, trabalho: impl FnOnce() + Send + 'static) {
+    type Trabalho = Box<dyn FnOnce() + Send>;
+    static FILA: std::sync::OnceLock<
+        std::sync::mpsc::SyncSender<(&'static str, Trabalho)>,
+    > = std::sync::OnceLock::new();
+    let fila = FILA.get_or_init(|| {
+        let (enviar, receber) =
+            std::sync::mpsc::sync_channel::<(&'static str, Trabalho)>(32);
+        let receber = Arc::new(Mutex::new(receber));
+        for numero in 0..4 {
+            let receber = receber.clone();
+            let resultado = std::thread::Builder::new()
+                .name(format!("trabalho-{numero}"))
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || loop {
+                    let item = {
+                        let guarda = match receber.lock() {
+                            Ok(guarda) => guarda,
+                            Err(envenenado) => envenenado.into_inner(),
+                        };
+                        guarda.recv()
+                    };
+                    match item {
+                        Ok((nome, trabalho)) => {
+                            let _ = core::executar_protegido(nome, trabalho);
+                        }
+                        Err(_) => break,
+                    }
+                });
+            if let Err(erro) = resultado {
+                core::log(&format!(
+                    "falha ao criar trabalhador do pool: {erro}"
+                ));
+            }
+        }
+        enviar
+    });
+    if fila.try_send((nome, Box::new(trabalho))).is_err() {
+        core::log(&format!(
+            "pool de trabalhos cheio; '{nome}' descartado (página              chamando rápido demais?)"
+        ));
+    }
+}
+
+/// Nonce de sessão do IPC: 16 bytes do gerador do sistema
+/// (BCryptGenRandom), hex. Sem ele, nenhum comando da página é
+/// aceito — script estranho que rode na WebView não tem o nonce.
+#[cfg(windows)]
+fn gerar_nonce_ipc() -> String {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algoritmo: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            tamanho: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    let mut bytes = [0u8; 16];
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            0x2,
+        )
+    };
+    if status != 0 {
+        // Reserva improvável: mistura relógio/pid/endereço. Melhor
+        // que nonce fixo, e o log diz que aconteceu.
+        core::log(&format!(
+            "BCryptGenRandom falhou (status {status:#x}); nonce de reserva"
+        ));
+        let semente = (core::agora_unix() as u128)
+            ^ ((std::process::id() as u128) << 64)
+            ^ (bytes.as_ptr() as u128);
+        let mut estado = semente | 1;
+        for byte in bytes.iter_mut() {
+            estado ^= estado << 13;
+            estado ^= estado >> 7;
+            estado ^= estado << 17;
+            *byte = (estado >> 64) as u8;
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Comparação em tempo constante (nonce não vaza por timing).
+#[cfg(windows)]
+fn nonce_confere(esperado: &str, recebido: Option<&str>) -> bool {
+    let Some(recebido) = recebido else {
+        return false;
+    };
+    if esperado.len() != recebido.len() {
+        return false;
+    }
+    esperado
+        .bytes()
+        .zip(recebido.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+/// Origem esperada da página embutida: o wry carrega o HTML com
+/// NavigateToString, cuja origem é about:blank (fragmento de
+/// âncora permitido). Qualquer outra origem é recusada.
+#[cfg(windows)]
+fn origem_pagina_valida(uri: &str) -> bool {
+    let minuscula = uri.to_ascii_lowercase();
+    minuscula == "about:blank"
+        || minuscula
+            .strip_prefix("about:blank#")
+            .map(|fragmento| {
+                !fragmento.is_empty()
+                    && fragmento
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            })
+            .unwrap_or(false)
+}
+
+/// Confirmação NATIVA (MessageBox do Windows) para comandos
+/// críticos (0.9.1): confirmação só em JS não conta como barreira.
+/// Devolve true só no "Sim".
+#[cfg(windows)]
+fn confirmar_nativo(janela: &Window, titulo: &str, texto: &str) -> bool {
+    use tao::platform::windows::WindowExtWindows;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            janela: *mut std::ffi::c_void,
+            texto: *const u16,
+            titulo: *const u16,
+            tipo: u32,
+        ) -> i32;
+    }
+    let largo =
+        |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 (Não é o padrão)
+    let resposta = unsafe {
+        MessageBoxW(
+            janela.hwnd() as *mut std::ffi::c_void,
+            largo(texto).as_ptr(),
+            largo(titulo).as_ptr(),
+            0x0000_0004 | 0x0000_0030 | 0x0000_0100,
+        )
+    };
+    resposta == 6 // IDYES
+}
+
+/// Id de fan vindo da página: texto curto, sem controles.
+#[cfg(windows)]
+fn id_fan_valido(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.chars().count() <= core::sensores::MAX_TEXTO
+        && !id.chars().any(|c| c.is_control())
 }
 
 #[cfg(windows)]
@@ -228,7 +396,7 @@ impl App {
         let tuning = self.tuning.clone();
         let config = self.config_tuning();
         let proxy = self.proxy.clone();
-        lancar_thread("tuning-estado", move || {
+        enfileirar_trabalho("tuning-estado", move || {
             let estado = tuning.estado();
             let json = json!({
                 "tipo": "estado",
@@ -241,6 +409,21 @@ impl App {
         });
     }
 
+    /// Tuning: confirmação nativa na primeira aplicação (o aceite
+    /// fica salvo; depois aplicar é direto, sem quebrar o uso).
+    /// Validação completa do perfil é no Rust (validado + faixas
+    /// da placa no gerenciador), nunca só na página.
+    fn confirmar_tuning_se_preciso(&self) -> bool {
+        if self.config_tuning().aviso_aceito {
+            return true;
+        }
+        confirmar_nativo(
+            &self.janela,
+            "Lastro Rust — tuning de GPU",
+            "Tuning de GPU mexe nos clocks da placa.\n\nCurva/offset              agressivo pode travar o driver ou o jogo (tela preta,              reinício do driver). Não danifica a placa dentro das              faixas que ela expõe, mas teste em jogo e use Reset para              voltar ao padrão.\n\nFechar o programa restaura o              padrão por padrão.\n\nContinuar?",
+        )
+    }
+
     fn tratar_pagina(&mut self, mensagem: &str) {
         let pedido: Value = match serde_json::from_str(mensagem) {
             Ok(valor) => valor,
@@ -249,6 +432,15 @@ impl App {
                 return;
             }
         };
+        // Barreira B4: sem o nonce da sessão, nenhum comando roda
+        // (script estranho na WebView não conhece o nonce).
+        if !nonce_confere(&self.nonce_ipc, pedido["nonce"].as_str()) {
+            core::log(&format!(
+                "IPC recusado: nonce ausente ou errado (cmd={:?})",
+                pedido["cmd"].as_str().unwrap_or("?")
+            ));
+            return;
+        }
         let comando = pedido["cmd"].as_str().unwrap_or("");
         match comando {
             "pronto" => {
@@ -325,7 +517,20 @@ impl App {
                 }
             }
             "iniciar-windows" => {
-                let ligado = pedido["ligado"].as_bool().unwrap_or(false);
+                let Some(ligado) = pedido["ligado"].as_bool() else {
+                    self.aviso("Pedido inválido (iniciar com o Windows).".into(), true);
+                    return;
+                };
+                if ligado
+                    && !confirmar_nativo(
+                        &self.janela,
+                        "Lastro Rust — iniciar com o Windows",
+                        "Abrir o Lastro Rust automaticamente toda vez que                          você entrar no Windows?\n\nIsso grava uma entrada                          em HKCU\\...\\Run (só do seu usuário, sem admin).                          Dá para desligar aqui depois.",
+                    )
+                {
+                    core::log("iniciar com o Windows: cancelado na confirmação nativa");
+                    return;
+                }
                 match coleta::definir_iniciar_windows(ligado) {
                     Ok(()) => {
                         core::log(&format!("iniciar com o Windows: {ligado}"));
@@ -346,13 +551,32 @@ impl App {
                 }
             }
             "apagar-historico" => {
-                let resultado = core::regravar_historico(&core::caminho_historico(), &[]);
+                if !confirmar_nativo(
+                    &self.janela,
+                    "Lastro Rust — apagar histórico",
+                    "Apagar todo o histórico gravado? As configurações                      ficam. Isso não tem volta.",
+                ) {
+                    core::log("apagar histórico: cancelado na confirmação nativa");
+                    return;
+                }
+                // Sob o MESMO lock da coleta (0.9.1): a amostra de
+                // 5 s não ressuscita o histórico nem disputa o
+                // temporário (que agora também é único).
+                let resultado = {
+                    let mut comp = match self.compartilhado.lock() {
+                        Ok(comp) => comp,
+                        Err(envenenado) => envenenado.into_inner(),
+                    };
+                    let resultado =
+                        core::regravar_historico(&core::caminho_historico(), &[]);
+                    if resultado.is_ok() {
+                        comp.historico.clear();
+                        comp.historico_kwh = 0.0;
+                    }
+                    resultado
+                };
                 match resultado {
                     Ok(()) => {
-                        if let Ok(mut comp) = self.compartilhado.lock() {
-                            comp.historico.clear();
-                            comp.historico_kwh = 0.0;
-                        }
                         core::log("histórico apagado a pedido dele");
                         self.aviso("Histórico apagado. As configurações ficaram.".into(), false);
                     }
@@ -362,7 +586,7 @@ impl App {
             "exportar-csv" => {
                 let compartilhado = self.compartilhado.clone();
                 let proxy = self.proxy.clone();
-                lancar_thread("exportar-csv", move || {
+                enfileirar_trabalho("exportar-csv", move || {
                     let amostras = compartilhado
                         .lock()
                         .map(|comp| comp.historico.clone())
@@ -378,8 +602,11 @@ impl App {
                     let csv = core::csv_historico(&amostras);
                     // BOM para o Excel abrir os acentos certos.
                     let conteudo = format!("\u{feff}{csv}");
-                    let (texto, erro) = match std::fs::write(&caminho, conteudo) {
-                        Ok(()) => {
+                    // Sem sobrescrever exportação do mesmo minuto.
+                    let gravado =
+                        core::escrever_sem_sobrescrever(&caminho, &conteudo);
+                    let (texto, erro) = match gravado {
+                        Ok(caminho) => {
                             core::log(&format!(
                                 "CSV exportado: {} ({} amostras)",
                                 caminho.display(),
@@ -403,7 +630,7 @@ impl App {
                 let periodo = pedido["periodo"].as_u64().unwrap_or(86400).clamp(60, 604800);
                 let compartilhado = self.compartilhado.clone();
                 let proxy = self.proxy.clone();
-                lancar_thread("historico", move || {
+                enfileirar_trabalho("historico", move || {
                     let agora = core::agora_unix();
                     let inicio = agora.saturating_sub(periodo);
                     let (amostras, preco) = compartilhado
@@ -444,7 +671,7 @@ impl App {
             }
             "atualizar-instalados" => {
                 let proxy = self.proxy.clone();
-                lancar_thread("instalados", move || {
+                enfileirar_trabalho("instalados", move || {
                     let lista = coleta::instalados();
                     core::log(&format!("programas instalados relidos: {}", lista.len()));
                     if let Ok(json) = serde_json::to_string(&lista) {
@@ -474,12 +701,30 @@ impl App {
             }
             "fan-aplicar" => {
                 let id = pedido["id"].as_str().unwrap_or("").to_string();
+                if !id_fan_valido(&id) {
+                    self.aviso("Fan inválido — nada foi comandado.".into(), true);
+                    return;
+                }
                 let percentual = pedido["percentual"].as_f64().unwrap_or(f64::NAN);
                 let permitir = pedido["permitir_abaixo_do_piso"]
                     .as_bool()
                     .unwrap_or(false);
                 match core::sensores::validar_percentual_fan(percentual, permitir) {
                     Ok(percentual) => {
+                        // Abaixo do piso de 20%: confirmação nativa,
+                        // não só a caixinha da página.
+                        if percentual < 20.0
+                            && !confirmar_nativo(
+                                &self.janela,
+                                "Lastro Rust — fan abaixo do piso",
+                                &format!(
+                                    "Comandar este fan em {percentual:.0}%,                                      abaixo do piso de segurança de 20%?\n\n                                     O failsafe de 95 °C continua valendo,                                      mas resfriamento baixo demais pode                                      esquentar a peça."
+                                ),
+                            )
+                        {
+                            core::log("fan abaixo do piso: cancelado na confirmação nativa");
+                            return;
+                        }
                         core::log(&format!(
                             "clique: fan {id} em {percentual:.0}% (manual)"
                         ));
@@ -501,6 +746,10 @@ impl App {
             }
             "fan-auto" => {
                 let id = pedido["id"].as_str().unwrap_or("").to_string();
+                if !id_fan_valido(&id) {
+                    self.aviso("Fan inválido — nada foi comandado.".into(), true);
+                    return;
+                }
                 core::log(&format!("clique: fan {id} de volta ao automático"));
                 self.gerenciador_sensores.fan_auto(id.clone());
                 self.atualizar_config_fans(|fans| {
@@ -523,6 +772,17 @@ impl App {
                     .lock()
                     .map(|comp| comp.config.fans.salvos.clone())
                     .unwrap_or_default();
+                if permitir
+                    && salvos.values().any(|pct| *pct < 20.0)
+                    && !confirmar_nativo(
+                        &self.janela,
+                        "Lastro Rust — fans abaixo do piso",
+                        "Reaplicar os fans salvos incluindo os abaixo do                          piso de segurança de 20%? O failsafe de 95 °C                          continua valendo.",
+                    )
+                {
+                    core::log("reaplicar fans abaixo do piso: cancelado na confirmação nativa");
+                    return;
+                }
                 if salvos.is_empty() {
                     self.aviso(
                         "Nenhum percentual de fan salvo ainda. Aplique                          um fan na página Fans e ele fica lembrado aqui."
@@ -638,10 +898,39 @@ impl App {
                     "lastro-rust-fan-notebook-descoberta-{}.txt",
                     core::carimbo_arquivo(core::agora_unix())
                 ));
+                // Sensores de fan/temperatura ja lidos (B9: o
+                // relatorio inclui o prometido; sem sensores
+                // ativos, diz isso em vez de omitir).
+                let sensores_txt = {
+                    let estado = self.gerenciador_sensores.estado.lock()
+                        .map(|comp| comp.quadro.clone()).unwrap_or(None);
+                    match estado {
+                        Some(quadro) => {
+                            let mut linhas = String::new();
+                            for hw in &quadro.hardware {
+                                for s in &hw.sensores {
+                                    if s.tipo == "Fan" || s.tipo == "Temperature" || s.tipo == "Control" {
+                                        linhas.push_str(&format!(
+                                            "- {} | {} | {} | {}\n", hw.nome, s.tipo, s.nome,
+                                            s.valor.map(|v| format!("{v:.1}")).unwrap_or_else(|| "sem leitura".into())));
+                                    }
+                                }
+                            }
+                            for c in &quadro.controles {
+                                linhas.push_str(&format!(
+                                    "- controle exposto: {} ({}) modo={} percentual={:?} rpm={:?}\n",
+                                    c.nome, c.hardware, c.modo, c.percentual, c.rpm));
+                            }
+                            if linhas.is_empty() { "nenhum sensor de fan/temperatura no quadro atual\n".into() } else { linhas }
+                        }
+                        None => "sensores completos nao ativos no momento do relatorio (ative e gere de novo para incluir fan/temperatura)\n".into(),
+                    }
+                };
                 let texto = format!(
                     "Lastro Rust {} - descoberta de fan de notebook (somente leitura)\n\
                      Fabricante: {}\nModelo: {}\nPlaca-mae: {}\nBIOS: {}\n\
                      CPU: {}\nVeredito: {:?} (escrita em EC: nao habilitada)\n\
+                     Sensores de fan/temperatura lidos:\n{}\
                      Nenhum registrador foi escrito. Envie este arquivo para mapearmos o modelo.\n",
                     core::VERSAO,
                     estatico.sistema_fabricante.as_deref().unwrap_or("sem leitura"),
@@ -650,9 +939,10 @@ impl App {
                     estatico.bios.as_deref().unwrap_or("sem leitura"),
                     estatico.cpu_nome.as_deref().unwrap_or("sem leitura"),
                     veredito,
+                    sensores_txt,
                 );
-                match std::fs::write(&caminho, texto) {
-                    Ok(()) => self.aviso(
+                match core::escrever_sem_sobrescrever(&caminho, &texto) {
+                    Ok(caminho) => self.aviso(
                         format!(
                             "Relatorio de descoberta salvo em {}. Me manda esse arquivo.",
                             caminho.display()
@@ -666,6 +956,14 @@ impl App {
                 }
             }
             "instalar-pawnio" => {
+                if !confirmar_nativo(
+                    &self.janela,
+                    "Lastro Rust — instalar PawnIO",
+                    "Instalar o driver PawnIO oficial e assinado?\n\nEle                      já vem embutido no Lastro Rust (hash e assinatura                      conferidos antes de abrir) e a janela oficial dele                      vai aparecer para você confirmar. É o driver que                      programas como FanControl e Libre Hardware Monitor                      usam para ler sensores.",
+                ) {
+                    core::log("instalar PawnIO: cancelado na confirmação nativa");
+                    return;
+                }
                 core::log("clique: instalar PawnIO oficial");
                 self.gerenciador_sensores.instalar_pawnio();
             }
@@ -679,11 +977,22 @@ impl App {
             }
             "salvar-overlay" => {
                 let overlay: core::overlay::ConfigOverlay =
-                    serde_json::from_value::<core::overlay::ConfigOverlay>(
+                    match serde_json::from_value::<core::overlay::ConfigOverlay>(
                         pedido["overlay"].clone(),
-                    )
-                        .unwrap_or_default()
-                        .validada();
+                    ) {
+                        Ok(config) => config.validada(),
+                        Err(erro) => {
+                            core::log(&format!(
+                                "configuração de overlay inválida recusada: {erro}"
+                            ));
+                            self.aviso(
+                                "Configuração do overlay inválida — nada foi salvo."
+                                    .into(),
+                                true,
+                            );
+                            return;
+                        }
+                    };
                 let resultado = {
                     let mut comp = match self.compartilhado.lock() {
                         Ok(comp) => comp,
@@ -739,7 +1048,7 @@ impl App {
                 match captura {
                     Some(captura) if !captura.quadros.is_empty() => {
                         let proxy = self.proxy.clone();
-                        lancar_thread("exportar-captura", move || {
+                        enfileirar_trabalho("exportar-captura", move || {
                             let downloads = std::env::var("USERPROFILE")
                                 .map(|p| {
                                     std::path::PathBuf::from(p)
@@ -753,9 +1062,11 @@ impl App {
                             let caminho = downloads.join(&nome);
                             let conteudo =
                                 format!("\u{feff}{}", captura.csv());
-                            let (texto, erro) =
-                                match std::fs::write(&caminho, conteudo) {
-                                    Ok(()) => {
+                            let gravado = core::escrever_sem_sobrescrever(
+                                &caminho, &conteudo,
+                            );
+                            let (texto, erro) = match gravado {
+                                    Ok(caminho) => {
                                         core::log(&format!(
                                             "CSV da captura exportado: {}                                              ({} quadros)",
                                             caminho.display(),
@@ -804,12 +1115,20 @@ impl App {
                 }
             }
             "aplicar-atualizacao" => {
+                if !confirmar_nativo(
+                    &self.janela,
+                    "Lastro Rust — atualizar",
+                    "Reiniciar agora para aplicar a atualização já                      baixada e conferida? Fans voltam ao automático e                      o tuning é restaurado antes de trocar a versão.",
+                ) {
+                    core::log("aplicar atualização: cancelado na confirmação nativa");
+                    return;
+                }
                 core::log("clique: reiniciar para atualizar");
                 let estado = self.atualizacao.clone();
                 let gerenciador = self.gerenciador_sensores.clone();
                 let tuning = self.tuning.clone();
                 let proxy = self.proxy.clone();
-                lancar_thread("aplicar-atualizacao", move || {
+                enfileirar_trabalho("aplicar-atualizacao", move || {
                     // Fans ao automático + componente encerrado
                     // ANTES de trocar o exe (fechamento limpo da
                     // 0.4.0); nunca fechar forçado.
@@ -855,11 +1174,16 @@ impl App {
                     pedido["perfil"].clone(),
                 ) {
                     Ok(perfil) => {
+                        if !self.confirmar_tuning_se_preciso() {
+                            core::log("tuning: cancelado na confirmação nativa");
+                            return;
+                        }
+                        let perfil = perfil.validado();
                         self.atualizar_config_tuning(|t| t.aviso_aceito = true);
                         let tuning = self.tuning.clone();
                         let config = self.config_tuning();
                         let proxy = self.proxy.clone();
-                        lancar_thread("tuning-aplicar", move || {
+                        enfileirar_trabalho("tuning-aplicar", move || {
                             let resultado = tuning.aplicar(&perfil);
                             let json = json!({
                                 "tipo": "estado",
@@ -881,7 +1205,7 @@ impl App {
                 let tuning = self.tuning.clone();
                 let config = self.config_tuning();
                 let proxy = self.proxy.clone();
-                lancar_thread("tuning-reset", move || {
+                enfileirar_trabalho("tuning-reset", move || {
                     let resultado = tuning.reset();
                     let json = json!({
                         "tipo": "estado",
@@ -935,13 +1259,18 @@ impl App {
                         .flatten();
                     match perfil {
                         Some(perfil) => {
+                            if !self.confirmar_tuning_se_preciso() {
+                                core::log("tuning (perfil): cancelado na confirmação nativa");
+                                return;
+                            }
+                            let perfil = perfil.validado();
                             self.atualizar_config_tuning(|t| {
                                 t.aviso_aceito = true
                             });
                             let tuning = self.tuning.clone();
                             let config = self.config_tuning();
                             let proxy = self.proxy.clone();
-                            lancar_thread("tuning-aplicar-perfil", move || {
+                            enfileirar_trabalho("tuning-aplicar-perfil", move || {
                                 let resultado = tuning.aplicar(&perfil);
                                 let json = json!({
                                     "tipo": "estado",
@@ -1157,6 +1486,19 @@ fn thread_coleta(
                 }
             }
             sensores_ativos_antes = sensores_ativos_agora;
+            // Aviso de atalho que não registrou (janela do overlay
+            // tenta de novo sozinha; aqui só mostra na página).
+            let aviso_atalho = overlay_janela
+                .aviso_atalho
+                .lock()
+                .ok()
+                .and_then(|mut aviso| aviso.take());
+            if let Some(texto) = aviso_atalho {
+                let _ = proxy.send_event(Evento::Aviso {
+                    texto,
+                    erro: true,
+                });
+            }
             // Atalho global de captura (janela do overlay).
             if overlay_janela
                 .pedido_captura
@@ -1376,6 +1718,10 @@ fn instalar_panic_hook() {
 }
 
 /// Instância única: duas cópias gravando o mesmo histórico, não.
+/// Nome em Global\ (0.9.1) para valer entre sessões do Windows;
+/// se a política do PC negar criar objeto global sem admin, cai
+/// para o nome local da sessão (comportamento anterior) em vez de
+/// impedir o programa de abrir.
 #[cfg(windows)]
 fn garantir_instancia_unica() -> bool {
     #[link(name = "kernel32")]
@@ -1387,14 +1733,30 @@ fn garantir_instancia_unica() -> bool {
         ) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
     }
-    let nome: Vec<u16> = "LastroRust-Edicao-Leandro"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, nome.as_ptr()) };
-    let ja_existe = unsafe { GetLastError() } == 183; // ERROR_ALREADY_EXISTS
-    // O handle vaza de propósito: vive até o processo fechar.
-    !ja_existe && !handle.is_null()
+    for nome_texto in [
+        "Global\\LastroRust-Edicao-Leandro",
+        "Local\\LastroRust-Edicao-Leandro",
+    ] {
+        let nome: Vec<u16> = nome_texto
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, nome.as_ptr()) };
+        let erro = unsafe { GetLastError() };
+        if !handle.is_null() {
+            // O handle vaza de propósito: vive até o processo fechar.
+            if nome_texto.starts_with("Local") {
+                core::log(
+                    "instância única: Global\\ negado neste PC; usando                      mutex da sessão",
+                );
+            }
+            return erro != 183; // ERROR_ALREADY_EXISTS
+        }
+        core::log(&format!(
+            "instância única: CreateMutexW({nome_texto}) falhou (código {erro})"
+        ));
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -1536,7 +1898,10 @@ fn executar() {
 
     let mut contexto = WebContext::new(Some(perfil_webview));
     let proxy_pagina = proxy.clone();
-    let html = ui::HTML.replace("__VERSAO__", core::VERSAO);
+    let nonce_ipc = gerar_nonce_ipc();
+    let html = ui::HTML
+        .replace("__VERSAO__", core::VERSAO)
+        .replace("__NONCE_IPC__", &nonce_ipc);
     let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
         .with_html(html)
         // Transparente para o acrílico do DWM aparecer atrás do
@@ -1544,13 +1909,75 @@ fn executar() {
         // pinta o fundo opaco da 0.7.0 por cima.
         .with_transparent(true)
         .with_bounds(Rect::default())
-        .with_ipc_handler(move |requisicao| {
-            let _ = proxy_pagina.send_event(Evento::Pagina(requisicao.body().clone()));
+        .with_ipc_handler({
+            // Limite de tamanho e taxa do IPC (0.9.1): mensagem
+            // gigante ou enxurrada é descartada com log espaçado.
+            let janela_taxa: Mutex<std::collections::VecDeque<std::time::Instant>> =
+                Mutex::new(std::collections::VecDeque::new());
+            let ultimo_log_recusa: Mutex<Option<std::time::Instant>> =
+                Mutex::new(None);
+            move |requisicao| {
+                let recusar = |motivo: &str| {
+                    let agora = std::time::Instant::now();
+                    let mut ultimo = match ultimo_log_recusa.lock() {
+                        Ok(guarda) => guarda,
+                        Err(envenenado) => envenenado.into_inner(),
+                    };
+                    if ultimo
+                        .map(|instante| {
+                            agora.duration_since(instante).as_secs() >= 10
+                        })
+                        .unwrap_or(true)
+                    {
+                        *ultimo = Some(agora);
+                        core::log(&format!("IPC recusado: {motivo}"));
+                    }
+                };
+                // Origem: só a página embutida (about:blank).
+                if !origem_pagina_valida(&requisicao.uri().to_string()) {
+                    recusar(&format!(
+                        "origem inesperada {:?}",
+                        requisicao.uri().to_string()
+                    ));
+                    return;
+                }
+                if requisicao.body().len() > 64 * 1024 {
+                    recusar("mensagem acima de 64 KB");
+                    return;
+                }
+                {
+                    let agora = std::time::Instant::now();
+                    let mut marcas = match janela_taxa.lock() {
+                        Ok(guarda) => guarda,
+                        Err(envenenado) => envenenado.into_inner(),
+                    };
+                    while marcas
+                        .front()
+                        .map(|instante| {
+                            agora.duration_since(*instante).as_secs() >= 10
+                        })
+                        .unwrap_or(false)
+                    {
+                        marcas.pop_front();
+                    }
+                    if marcas.len() >= 240 {
+                        recusar("taxa acima de 240 mensagens/10 s");
+                        return;
+                    }
+                    marcas.push_back(agora);
+                }
+                let _ = proxy_pagina
+                    .send_event(Evento::Pagina(requisicao.body().clone()));
+            }
         })
         .with_navigation_handler(|url| {
-            // Nenhuma navegação para fora: a página é só a embutida.
-            let minuscula = url.to_ascii_lowercase();
-            minuscula.starts_with("about:") || minuscula.starts_with("data:")
+            // Só a página interna (about:blank do NavigateToString).
+            // data:/http:/file:/qualquer outro esquema: recusado.
+            let permitido = origem_pagina_valida(&url);
+            if !permitido {
+                core::log(&format!("navegação recusada: {url}"));
+            }
+            permitido
         })
         .build_as_child(&janela)
     {
@@ -1600,6 +2027,7 @@ fn executar() {
         atualizacao: atualizacao.clone(),
         verificar_agora: verificar_agora.clone(),
         recado_atualizacao,
+        nonce_ipc,
         ultimo_estado: None,
         ultimo_estatico: None,
         ultimos_instalados: None,
@@ -1679,12 +2107,14 @@ fn executar() {
                     app.aviso(erro, true);
                 }
                 if fechar {
+                    overlay_janela::parar();
                     *fluxo = ControlFlow::Exit;
                 }
             }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     core::log("janela fechada por ele; encerrando");
+                    overlay_janela::parar();
                     app.gerenciador_sensores.encerrar();
                     let manter = app
                         .compartilhado

@@ -1,12 +1,17 @@
-# Componentes de terceiros — Lastro Rust 0.4.0
+# Componentes de terceiros — Lastro Rust 0.9.1
 
 A interface e o núcleo do Lastro Rust são código original em Rust
 (inspirado no Lastro de murilaiooo, Apache 2.0 — nenhum código do
 original foi copiado). Os sensores completos e o overlay
 (opcionais, só no clique + UAC) usam os componentes abaixo,
 **sem modificação**, embutidos no `LastroRust.exe` e extraídos
-com SHA-256 conferido para
-`%LOCALAPPDATA%\LastroRust\sensores\0.4.0\`.
+com SHA-256 conferido para uma pasta nova por sessão
+(`%LOCALAPPDATA%\LastroRust\sensores\sessao-<aleatório>\`, ACL só
+dono/SYSTEM/Administradores, arquivos travados e reconferidos
+antes de executar). Textos completos das licenças em `licencas/`
+(MIT, MPL-2.0, GPL-2.0, LGPL-2.1, Unicode-3.0, Unlicense) e
+`LICENSE` (Apache-2.0, licença do nosso código). Crates Rust:
+`THIRD-PARTY-RUST.md`.
 
 ## LibreHardwareMonitorLib 0.9.6 — MPL-2.0
 
@@ -81,8 +86,11 @@ licença acompanham o código-fonte correspondente.
 ## Nosso componente
 
 `LastroSensores.exe` é código nosso (`sensores/Program.cs`,
-incluído no zip de código-fonte), .NET Framework 4.7.2, somente
-leitura: nenhum sensor de controle (fan) é escrito ou exibido.
+incluído no zip de código-fonte), .NET Framework 4.7.2. Lê os
+sensores e, desde a 0.4.0, **escreve fans** — só no clique do
+usuário na página Fans, com piso de 20% imposto no próprio
+componente (abaixo só com marca explícita), failsafe térmico e
+restauração ao automático ao fechar/desativar/cair.
 SHA-256 desta build: ver `src/sensores_hashes.rs` (conferido na
 extração, arquivo a arquivo).
 

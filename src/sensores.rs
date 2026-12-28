@@ -20,10 +20,14 @@
 //!
 //! Este módulo tem a lógica pura (validação do quadro JSON,
 //! seleção da temperatura da CPU, estados) testável em qualquer
-//! sistema, e a parte Windows (extração com hash conferido, pipe
-//! local com token + ACL, UAC, PawnIO) atrás de `cfg(windows)`.
+//! sistema, e a parte Windows atrás de `cfg(windows)`: extração
+//! para pasta nova aleatória por sessão com ACL restritiva,
+//! whitelist, arquivos travados com FILE_SHARE_READ e rehash
+//! antes do UAC (B1), pipe local com token + ACL, PawnIO no
+//! mesmo ritual.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
 
 pub const MAX_QUADRO_BYTES: usize = 512 * 1024;
 pub const MAX_HARDWARE: usize = 64;
@@ -625,6 +629,69 @@ pub fn validar_candidatos(texto: &str) -> Option<Vec<(String, u32, u64)>> {
     Some(candidatos)
 }
 
+/// FILETIME do Windows (intervalos de 100 ns desde
+/// 1601-01-01) → unix ms, para a identidade do processo
+/// (`GetProcessTimes`). Zero, anterior à época unix ou lixo
+/// devolve `None` — criação desconhecida, nunca inventada.
+pub fn filetime_para_unix_ms(filetime: u64) -> Option<u64> {
+    // 11644473600 s entre 1601 e 1970, em intervalos de 100 ns.
+    const EPOCA_UNIX_FILETIME: u64 = 116_444_736_000_000_000;
+    filetime
+        .checked_sub(EPOCA_UNIX_FILETIME)
+        .map(|intervalos| intervalos / 10_000)
+        .filter(|ms| *ms > 0)
+}
+
+/// Alvo do overlay no modo "só com jogo em primeiro plano"
+/// (B7): caminho exigente, fail-closed. Além da denylist +
+/// PID/nome de quem apresentou quadros
+/// (`overlay::escolher_alvo_exigente`), exige as duas medições
+/// de verdade:
+/// - `fullscreen == Some(true)` (janela cobre o monitor;
+///   `None` = não deu para medir → sem alvo);
+/// - hora de criação conhecida dos dois lados (primeiro plano
+///   e candidato que apresentou) — sem ela, PID reusado pelo
+///   Windows poderia herdar os quadros de outro processo com
+///   o mesmo nome, então não escolhe alvo.
+pub fn alvo_so_jogo_exigente(
+    primeiro_plano: Option<(&crate::overlay::IdentidadeProcesso, Option<bool>)>,
+    recentes: &[(crate::overlay::IdentidadeProcesso, u64)],
+    agora_ms: u64,
+) -> Option<(u32, String)> {
+    let (frente, fullscreen) = primeiro_plano?;
+    if fullscreen != Some(true) || frente.criacao_unix_ms.is_none() {
+        return None;
+    }
+    // Só candidatos com criação medida entram na comparação:
+    // identidade incompleta não prova ser o mesmo processo.
+    let completos: Vec<(crate::overlay::IdentidadeProcesso, u64)> = recentes
+        .iter()
+        .filter(|(identidade, _)| identidade.criacao_unix_ms.is_some())
+        .cloned()
+        .collect();
+    crate::overlay::escolher_alvo_exigente(
+        Some((frente, fullscreen)),
+        &completos,
+        agora_ms,
+    )
+}
+
+/// O resumo de candidatos só renova o heartbeat do overlay se o
+/// PresentMon produziu CSV (cabeçalho ou linha válida) há pouco:
+/// resumo sozinho, com o PresentMon vivo mas mudo, não prova
+/// captura (B8). O sidecar marca "csv_recente" no resumo.
+pub fn candidatos_csv_recente(texto: &str) -> bool {
+    if texto.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(bruto) = serde_json::from_str::<serde_json::Value>(texto)
+    else {
+        return false;
+    };
+    bruto["tipo"].as_str() == Some("candidatos")
+        && bruto["csv_recente"].as_bool() == Some(true)
+}
+
 /// Teto de lotes de quadros processados por ciclo de leitura.
 /// Sob inundação, lote velho de overlay é descartado (contado e
 /// logado) em vez de atrasar o quadro de sensores — foi a
@@ -880,6 +947,37 @@ impl PrazosSensores {
     }
 }
 
+/// Teto do spawn ao "olá" (B8): contado de quando o processo
+/// elevado subiu, independente de ele conectar ou mandar estado.
+/// Conectou e calou (ou nem conectou) por mais que isto, a sessão
+/// elevada é encerrada com etapa + trecho do log — nunca fica
+/// "ativando" para sempre com processo elevado vivo.
+pub const PRAZO_OLA_MS: u64 = PRAZO_INICIALIZACAO_MS;
+
+pub fn spawn_sem_ola_expirado(decorrido_ms: u64, ola_recebido: bool) -> bool {
+    !ola_recebido && decorrido_ms > PRAZO_OLA_MS
+}
+
+/// Prazo de uma linha parcial no pipe (B8): pedaço sem '\n' há
+/// mais que isto é sidecar travado/malicioso, não quadro grande
+/// a caminho (pipe local entrega em milissegundos).
+pub const LIMITE_LINHA_PARCIAL_MS: u64 = 15_000;
+
+/// Linha parcial estourou o teto de tamanho (MAX_QUADRO_BYTES,
+/// o maior quadro legítimo) ou o prazo? Devolve o motivo.
+pub fn linha_parcial_expirada(
+    tamanho_bytes: usize,
+    idade_ms: u64,
+) -> Option<&'static str> {
+    if tamanho_bytes > MAX_QUADRO_BYTES {
+        return Some("teto de tamanho");
+    }
+    if tamanho_bytes > 0 && idade_ms > LIMITE_LINHA_PARCIAL_MS {
+        return Some("prazo");
+    }
+    None
+}
+
 /// Texto de progresso de uma mensagem {"tipo":"estado",...} do
 /// sidecar, limpo e limitado. None se não for mensagem de estado.
 pub fn texto_estado(texto: &str) -> Option<String> {
@@ -955,6 +1053,78 @@ pub fn dividir_linhas_completas(buffer: &mut Vec<u8>) -> Vec<String> {
 
 
 // =====================================================================
+// Pasta de sessão do componente elevado (B1) — lógica pura
+// =====================================================================
+
+/// Nome do instalador oficial do PawnIO embutido.
+pub const PAWNIO_ARQUIVO: &str = "PawnIO_setup.exe";
+
+/// Whitelist da pasta de sessão: os 15 arquivos do sidecar
+/// (sensores_hashes.rs) + PresentMon + PawnIO. Qualquer outro
+/// nome na pasta é estranho plantado e a sessão recusa (B1).
+pub fn arquivo_sessao_permitido(nome: &str) -> bool {
+    nome == crate::overlay::PRESENTMON_ARQUIVO
+        || nome == PAWNIO_ARQUIVO
+        || crate::sensores_hashes::ARQUIVOS_SENSORES
+            .iter()
+            .any(|(esperado, _, _)| *esperado == nome)
+}
+
+/// Nomes presentes fora da whitelist (ordenados, para o log).
+pub fn arquivos_estranhos<'a>(
+    presentes: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let mut estranhos: Vec<&str> = presentes
+        .into_iter()
+        .filter(|nome| !arquivo_sessao_permitido(nome))
+        .collect();
+    estranhos.sort_unstable();
+    estranhos
+}
+
+/// O caminho está lexicalmente dentro da pasta (sem ".." escapando
+/// nem prefixo parecido)? Comparação por componentes, sem tocar
+/// o disco. Usado para conferir --presentmon/--log da sessão.
+pub fn caminho_dentro_da_pasta(pasta: &Path, caminho: &Path) -> bool {
+    fn normalizar(caminho: &Path) -> Option<Vec<String>> {
+        let mut partes: Vec<String> = Vec::new();
+        for componente in caminho.components() {
+            match componente {
+                Component::RootDir => partes.push("/".into()),
+                Component::Prefix(prefixo) => {
+                    partes.push(prefixo.as_os_str().to_string_lossy().into_owned())
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    // ".." só sobe se houver componente comum para
+                    // cancelar; escapar da raiz é inválido.
+                    match partes.last().map(|p| p.as_str()) {
+                        Some("/") | None => return None,
+                        Some(_) => {
+                            partes.pop();
+                        }
+                    }
+                }
+                Component::Normal(parte) => {
+                    partes.push(parte.to_string_lossy().into_owned())
+                }
+            }
+        }
+        Some(partes)
+    }
+    let (Some(pasta), Some(caminho)) =
+        (normalizar(pasta), normalizar(caminho))
+    else {
+        return false;
+    };
+    caminho.len() > pasta.len()
+        && caminho[..pasta.len()]
+            .iter()
+            .zip(&pasta)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+// =====================================================================
 // Controle de fans (0.4.0) — lógica pura
 // =====================================================================
 
@@ -996,9 +1166,12 @@ fn id_fan_valido(id: &str) -> Result<String, String> {
 }
 
 /// Linha de comando para o pipe de comandos do sidecar:
-/// {"cmd":"fan","id":"...","percentual":N}. O sidecar confere o
-/// id contra a lista viva de controles antes de escrever no
-/// hardware; aqui validamos formato, faixa e piso.
+/// {"cmd":"fan","id":"...","percentual":N,
+/// "permitir_abaixo_do_piso":bool}. O sidecar confere o id contra
+/// a lista viva de controles antes de escrever no hardware e
+/// impõe o piso de 20% ele mesmo (B5): abaixo do piso só com a
+/// marca explícita presente no comando; sem a marca, ele prende
+/// em 20% mesmo se quem falar com o pipe pedir menos.
 pub fn montar_comando_fan(
     id: &str,
     percentual: f64,
@@ -1012,6 +1185,7 @@ pub fn montar_comando_fan(
             "cmd": "fan",
             "id": id,
             "percentual": percentual as u32,
+            "permitir_abaixo_do_piso": permitir_abaixo_do_piso,
         })
     ))
 }
@@ -1156,7 +1330,10 @@ mod win {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::ffi::c_void;
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
     use std::sync::mpsc::{
         Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError,
@@ -1392,84 +1569,663 @@ mod win {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    fn pasta_sensores() -> PathBuf {
-        crate::pasta_dados()
-            .join("sensores")
-            .join(crate::VERSAO)
+    // ---------------- Pasta de sessão (B1) ----------------
+    //
+    // Correção mínima do B1: cada ativação extrai sidecar/DLLs/
+    // PresentMon (e o instalador do PawnIO, na sua vez) para uma
+    // pasta NOVA de nome aleatório, criada com ACL só do dono +
+    // SYSTEM + Administradores, recusando reparse point em
+    // qualquer componente do caminho. Temporário tem nome
+    // aleatório e criação exclusiva; arquivo estranho na pasta
+    // (fora da whitelist) recusa a sessão. Depois do hash, cada
+    // arquivo fica aberto com FILE_SHARE_READ (sem share de
+    // escrita/exclusão) até o processo elevado subir — o
+    // PresentMon, durante toda a sessão — e o hash é recalculado
+    // do handle travado, com identidade do caminho conferida,
+    // imediatamente antes do ShellExecuteExW (runas). Arquivo
+    // travado não é trocado durante a janela do UAC; caminho
+    // trocado por rename/junction não casa com o handle e aborta.
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    /// DACL protegida (sem herança do pai), herdável pelos
+    /// arquivos: dono (OW), SYSTEM (SY) e Administradores (BA)
+    /// com acesso total; ninguém mais.
+    const SDDL_PASTA_SESSAO: &str =
+        "D:P(A;OICI;GA;;;OW)(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
+
+    fn largo_caminho(caminho: &Path) -> Vec<u16> {
+        caminho
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
-    /// Extrai sidecar + DLLs embutidos conferindo o SHA-256 de cada
-    /// arquivo antes de gravar e depois de gravar. Divergiu, aborta.
-    fn extrair_sensores() -> Result<PathBuf, String> {
-        let pasta = pasta_sensores();
-        std::fs::create_dir_all(&pasta)
-            .map_err(|e| format!("criar pasta de sensores: {e}"))?;
-        for (nome, bytes, hash_esperado) in crate::sensores_hashes::ARQUIVOS_SENSORES {
-            if hash_hex(bytes) != *hash_esperado {
+    fn eh_reparse(caminho: &Path) -> bool {
+        std::fs::symlink_metadata(caminho)
+            .map(|meta| {
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            })
+            .unwrap_or(false)
+    }
+
+    /// Nenhum componente do caminho pode ser junction/symlink:
+    /// create_dir_all/extração seguindo reparse era o buraco do B1.
+    fn conferir_componentes_sem_reparse(
+        caminho: &Path,
+    ) -> Result<(), String> {
+        for ancestral in caminho.ancestors() {
+            if eh_reparse(ancestral) {
                 return Err(format!(
-                    "arquivo embutido {nome} não confere no SHA-256; \
-                     sensores não ativados. Baixe o Lastro Rust de novo."
+                    "componente do caminho é junction/symlink \
+                     (reparse point), recusado por segurança: {}",
+                    ancestral.display()
                 ));
             }
-            let destino = pasta.join(nome);
-            let ja_confere = std::fs::read(&destino)
-                .map(|gravado| hash_hex(&gravado) == *hash_esperado)
-                .unwrap_or(false);
-            if ja_confere {
-                continue;
-            }
-            let temporario = pasta.join(format!("{nome}.novo"));
-            std::fs::write(&temporario, bytes)
-                .map_err(|e| format!("extrair {nome}: {e}"))?;
-            let gravado = std::fs::read(&temporario)
-                .map_err(|e| format!("conferir {nome}: {e}"))?;
-            if hash_hex(&gravado) != *hash_esperado {
-                let _ = std::fs::remove_file(&temporario);
-                return Err(format!(
-                    "a cópia extraída de {nome} não conferiu no SHA-256; \
-                     nada foi executado."
-                ));
-            }
-            if destino.exists() {
-                let _ = std::fs::remove_file(&destino);
-            }
-            std::fs::rename(&temporario, &destino)
-                .map_err(|e| format!("instalar {nome}: {e}"))?;
         }
-        // PresentMon oficial embutido, mesmo ritual de hash.
-        if hash_hex(PRESENTMON) != crate::overlay::PRESENTMON_SHA256 {
+        Ok(())
+    }
+
+    /// CreateDirectoryW com a ACL da sessão. Ok(true) = criou;
+    /// Ok(false) = já existia (quem chama confere o que é).
+    fn criar_diretorio_com_acl(caminho: &Path) -> Result<bool, String> {
+        let mut descritor: *mut c_void = std::ptr::null_mut();
+        let sddl = largo(SDDL_PASTA_SESSAO);
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descritor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || descritor.is_null() {
             return Err(
-                "o PresentMon embutido não confere no SHA-256; nada                  foi executado. Baixe o Lastro Rust de novo."
+                "não consegui montar a ACL da pasta de sessão".into()
+            );
+        }
+        let mut atributos = SecurityAttributes {
+            tamanho: std::mem::size_of::<SecurityAttributes>() as u32,
+            descritor,
+            herdar: 0,
+        };
+        let criado = unsafe {
+            CreateDirectoryW(
+                largo_caminho(caminho).as_ptr(),
+                &mut atributos as *mut SecurityAttributes as *mut c_void,
+            )
+        };
+        let erro = if criado == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        unsafe { LocalFree(descritor) };
+        if criado != 0 {
+            return Ok(true);
+        }
+        // 183 = ERROR_ALREADY_EXISTS
+        if erro == 183 {
+            return Ok(false);
+        }
+        Err(format!(
+            "criar pasta {} falhou (código {erro})",
+            caminho.display()
+        ))
+    }
+
+    /// Garante a cadeia de pastas até `caminho`, criando o que
+    /// falta com a ACL da sessão e recusando reparse point ou
+    /// arquivo no lugar de pasta em qualquer componente.
+    fn garantir_diretorio(caminho: &Path) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(caminho) {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(format!(
+                    "componente do caminho é junction/symlink \
+                     (reparse point), recusado por segurança: {}",
+                    caminho.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "{} existe e não é pasta; sensores não ativados",
+                    caminho.display()
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(pai) = caminho.parent() {
+            if !pai.as_os_str().is_empty() {
+                garantir_diretorio(pai)?;
+            }
+        }
+        criar_diretorio_com_acl(caminho)?;
+        // Corrida ou pré-existente: confere o resultado final.
+        let meta = std::fs::symlink_metadata(caminho).map_err(|e| {
+            format!("conferir pasta {}: {e}", caminho.display())
+        })?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !meta.is_dir()
+        {
+            return Err(format!(
+                "pasta {} não é um diretório comum; recusado",
+                caminho.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn base_sensores() -> Result<PathBuf, String> {
+        // Caminho absoluto sempre: o sidecar confere --presentmon
+        // e --log contra a pasta dele, e caminho relativo mudaria
+        // de sentido com o diretório de trabalho do elevado.
+        std::path::absolute(crate::pasta_dados().join("sensores"))
+            .map_err(|e| format!("resolver pasta de sensores: {e}"))
+    }
+
+    /// Pasta nova por sessão, nome aleatório, ACL restritiva.
+    /// Nome já existente (colisão ou plantado) nunca é reusado:
+    /// sorteia outro.
+    fn criar_pasta_sessao(prefixo: &str) -> Result<PathBuf, String> {
+        let base = base_sensores()?;
+        garantir_diretorio(&base)?;
+        for _ in 0..16 {
+            let caminho =
+                base.join(format!("{prefixo}-{}", aleatorio_hex(16)));
+            if criar_diretorio_com_acl(&caminho)? {
+                conferir_componentes_sem_reparse(&caminho)?;
+                return Ok(caminho);
+            }
+        }
+        Err(
+            "não consegui criar uma pasta de sessão nova; nada foi \
+             executado"
+                .into(),
+        )
+    }
+
+    fn hash_arquivo_aberto(
+        arquivo: &mut std::fs::File,
+    ) -> Result<String, String> {
+        arquivo
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("relendo arquivo conferido: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let lidos = arquivo
+                .read(&mut buffer)
+                .map_err(|e| format!("relendo arquivo conferido: {e}"))?;
+            if lidos == 0 {
+                break;
+            }
+            hasher.update(&buffer[..lidos]);
+        }
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    /// Identidade física do arquivo (volume + índice): prova que
+    /// o caminho ainda aponta para o mesmo arquivo do handle
+    /// travado, não para um substituto via rename/junction.
+    fn identidade_arquivo(handle: Handle) -> Option<(u32, u32, u32)> {
+        let mut informacao = ByHandleFileInformation::default();
+        let ok = unsafe {
+            GetFileInformationByHandle(handle, &mut informacao)
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            informacao.volume,
+            informacao.indice_alto,
+            informacao.indice_baixo,
+        ))
+    }
+
+    /// Arquivo extraído e travado: handle aberto com
+    /// FILE_SHARE_READ (ninguém escreve, apaga ou renomeia o
+    /// arquivo enquanto o handle viver) e hash conferido dele.
+    struct ArquivoTravado {
+        nome: String,
+        caminho: PathBuf,
+        hash: String,
+        arquivo: std::fs::File,
+    }
+
+    impl ArquivoTravado {
+        /// Rehash do handle travado + caminho ainda é o mesmo
+        /// arquivo físico + nenhum componente virou reparse.
+        fn conferir(&mut self) -> Result<(), String> {
+            conferir_componentes_sem_reparse(&self.caminho)?;
+            let hash = hash_arquivo_aberto(&mut self.arquivo)?;
+            if hash != self.hash {
+                return Err(format!(
+                    "{} divergiu no SHA-256 depois de extraído; \
+                     nada foi executado",
+                    self.nome
+                ));
+            }
+            let aberto = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&self.caminho)
+                .map_err(|e| {
+                    format!("reabrir {} para conferir: {e}", self.nome)
+                })?;
+            let identidade_travado =
+                identidade_arquivo(self.arquivo.as_raw_handle());
+            let identidade_caminho =
+                identidade_arquivo(aberto.as_raw_handle());
+            if identidade_travado.is_none()
+                || identidade_travado != identidade_caminho
+            {
+                return Err(format!(
+                    "o caminho de {} não aponta mais para o arquivo \
+                     conferido (troca detectada); nada foi executado",
+                    self.nome
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Abre travando (FILE_SHARE_READ) e confere o hash do handle.
+    fn abrir_travado(
+        caminho: &Path,
+        nome: &str,
+        hash_esperado: &str,
+    ) -> Result<ArquivoTravado, String> {
+        conferir_componentes_sem_reparse(caminho)?;
+        let mut arquivo = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(caminho)
+            .map_err(|e| format!("abrir {nome} travado: {e}"))?;
+        if hash_arquivo_aberto(&mut arquivo)? != hash_esperado {
+            return Err(format!(
+                "{nome} não confere no SHA-256; nada foi executado"
+            ));
+        }
+        Ok(ArquivoTravado {
+            nome: nome.to_string(),
+            caminho: caminho.to_path_buf(),
+            hash: hash_esperado.to_string(),
+            arquivo,
+        })
+    }
+
+    /// Extrai um embutido: hash do embutido, temporário de nome
+    /// aleatório com criação exclusiva (nunca {nome}.novo, nunca
+    /// segue arquivo plantado), hash do gravado, rename para o
+    /// nome final (que não pode pré-existir) e trava com hash do
+    /// handle. Qualquer divergência aborta sem executar.
+    fn extrair_arquivo_travado(
+        pasta: &Path,
+        nome: &str,
+        bytes: &[u8],
+        hash_esperado: &str,
+    ) -> Result<ArquivoTravado, String> {
+        if hash_hex(bytes) != hash_esperado {
+            return Err(format!(
+                "arquivo embutido {nome} não confere no SHA-256; \
+                 nada foi executado. Baixe o Lastro Rust de novo."
+            ));
+        }
+        let destino = pasta.join(nome);
+        if std::fs::symlink_metadata(&destino).is_ok() {
+            return Err(format!(
+                "{nome} já existia na pasta nova da sessão \
+                 (estranho plantado); nada foi executado"
+            ));
+        }
+        let mut temporario: Option<PathBuf> = None;
+        for _ in 0..8 {
+            let candidato =
+                pasta.join(format!(".tmp-{}", aleatorio_hex(16)));
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&candidato)
+            {
+                Ok(mut arquivo) => {
+                    let gravacao = arquivo
+                        .write_all(bytes)
+                        .and_then(|()| arquivo.sync_all())
+                        .map_err(|e| format!("extrair {nome}: {e}"))
+                        .and_then(|()| hash_arquivo_aberto(&mut arquivo));
+                    drop(arquivo);
+                    match gravacao {
+                        Ok(hash) if hash == hash_esperado => {
+                            temporario = Some(candidato);
+                            break;
+                        }
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&candidato);
+                            return Err(format!(
+                                "a cópia extraída de {nome} não \
+                                 conferiu no SHA-256; nada foi executado"
+                            ));
+                        }
+                        Err(erro) => {
+                            let _ = std::fs::remove_file(&candidato);
+                            return Err(erro);
+                        }
+                    }
+                }
+                Err(erro)
+                    if erro.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    continue;
+                }
+                Err(erro) => {
+                    return Err(format!("extrair {nome}: {erro}"));
+                }
+            }
+        }
+        let temporario = temporario.ok_or_else(|| {
+            format!("não consegui criar temporário exclusivo para {nome}")
+        })?;
+        if std::fs::symlink_metadata(&destino).is_ok() {
+            let _ = std::fs::remove_file(&temporario);
+            return Err(format!(
+                "{nome} apareceu na pasta da sessão durante a \
+                 extração (estranho plantado); nada foi executado"
+            ));
+        }
+        if let Err(erro) = std::fs::rename(&temporario, &destino) {
+            let _ = std::fs::remove_file(&temporario);
+            return Err(format!("instalar {nome}: {erro}"));
+        }
+        abrir_travado(&destino, nome, hash_esperado)
+    }
+
+    /// Pasta de uma sessão (ou da instalação do PawnIO) com os
+    /// arquivos travados. Limpar arquiva o log do sidecar no
+    /// log.txt principal, solta as travas e apaga a pasta —
+    /// recusando apagar através de reparse point.
+    struct PastaSessao {
+        caminho: PathBuf,
+        arquivos: Vec<ArquivoTravado>,
+        limpa: bool,
+    }
+
+    impl PastaSessao {
+        fn caminho_log(&self) -> PathBuf {
+            self.caminho.join("sensores.log")
+        }
+
+        fn conferir_todos(&mut self) -> Result<(), String> {
+            conferir_componentes_sem_reparse(&self.caminho)?;
+            for arquivo in &mut self.arquivos {
+                arquivo.conferir()?;
+            }
+            Ok(())
+        }
+
+        /// Confere um arquivo pelo nome; com `authenticode`,
+        /// valida a assinatura pelo caminho entre duas conferências
+        /// de identidade (troca durante a validação é detectada).
+        fn conferir_um(
+            &mut self,
+            nome: &str,
+            authenticode: bool,
+        ) -> Result<(), String> {
+            let arquivo = self
+                .arquivos
+                .iter_mut()
+                .find(|arquivo| arquivo.nome == nome)
+                .ok_or_else(|| {
+                    format!("{nome} não está na pasta da sessão")
+                })?;
+            arquivo.conferir()?;
+            if authenticode {
+                let caminho = arquivo.caminho.clone();
+                if !authenticode_valido(&caminho) {
+                    crate::log(&format!(
+                        "{nome}: assinatura Authenticode NÃO validou; \
+                         abortando"
+                    ));
+                    return Err(format!(
+                        "a assinatura digital de {nome} não validou \
+                         neste Windows; por segurança, nada foi \
+                         executado. Baixe o Lastro Rust de novo."
+                    ));
+                }
+                arquivo.conferir()?;
+            }
+            Ok(())
+        }
+
+        fn soltar_travas(&mut self) {
+            self.arquivos.clear();
+        }
+
+        /// O log do sidecar mora na pasta da sessão (ele recusa
+        /// --log fora dela); ao limpar, o trecho final vai para o
+        /// log.txt principal para não perder o diagnóstico.
+        fn arquivar_log(&self) {
+            let caminho = self.caminho_log();
+            if eh_reparse(&caminho) {
+                return;
+            }
+            let Ok(conteudo) = std::fs::read(&caminho) else {
+                return;
+            };
+            if conteudo.is_empty() {
+                return;
+            }
+            const TETO_ARQUIVO_LOG: usize = 512 * 1024;
+            let trecho = if conteudo.len() > TETO_ARQUIVO_LOG {
+                &conteudo[conteudo.len() - TETO_ARQUIVO_LOG..]
+            } else {
+                &conteudo[..]
+            };
+            let log_principal = crate::caminho_log();
+            if let Some(pai) = log_principal.parent() {
+                let _ = std::fs::create_dir_all(pai);
+            }
+            if let Ok(mut arquivo) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_principal)
+            {
+                let _ = arquivo.write_all(trecho);
+                if !trecho.ends_with(b"\n") {
+                    let _ = arquivo.write_all(b"\n");
+                }
+            }
+        }
+
+        fn limpar(&mut self) {
+            if self.limpa {
+                return;
+            }
+            self.limpa = true;
+            self.arquivar_log();
+            self.soltar_travas();
+            if eh_reparse(&self.caminho) {
+                crate::log(&format!(
+                    "pasta de sessão virou junction/symlink; NÃO \
+                     apagada por segurança: {}",
+                    self.caminho.display()
+                ));
+                return;
+            }
+            if let Err(erro) = std::fs::remove_dir_all(&self.caminho) {
+                crate::log(&format!(
+                    "pasta de sessão não apagada ({}): {erro}",
+                    self.caminho.display()
+                ));
+            }
+        }
+    }
+
+    impl Drop for PastaSessao {
+        fn drop(&mut self) {
+            self.limpar();
+        }
+    }
+
+    /// Whitelist da pasta (B1): estranho, subpasta ou reparse
+    /// recusa a sessão. O PawnIO é permitido pela whitelist; se
+    /// aparecer sem termos extraído, só entra travado e com o
+    /// hash oficial conferido. Na pasta do instalador do PawnIO
+    /// (`somente_pawnio`), só ele pode existir.
+    fn conferir_whitelist(
+        pasta: &mut PastaSessao,
+        somente_pawnio: bool,
+    ) -> Result<(), String> {
+        let mut presentes: Vec<String> = Vec::new();
+        let entradas = std::fs::read_dir(&pasta.caminho)
+            .map_err(|e| format!("listar pasta da sessão: {e}"))?;
+        for entrada in entradas {
+            let entrada = entrada
+                .map_err(|e| format!("listar pasta da sessão: {e}"))?;
+            let nome = entrada.file_name().to_string_lossy().into_owned();
+            let meta = entrada
+                .metadata()
+                .map_err(|e| format!("conferir {nome} na sessão: {e}"))?;
+            if meta.is_dir()
+                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+            {
+                return Err(format!(
+                    "item estranho na pasta da sessão recusado: {nome}"
+                ));
+            }
+            presentes.push(nome);
+        }
+        let estranhos: Vec<&str> = if somente_pawnio {
+            presentes
+                .iter()
+                .map(|nome| nome.as_str())
+                .filter(|nome| *nome != PAWNIO_ARQUIVO)
+                .collect()
+        } else {
+            arquivos_estranhos(presentes.iter().map(|nome| nome.as_str()))
+        };
+        if !estranhos.is_empty() {
+            crate::log(&format!(
+                "pasta de sessão com arquivo estranho recusada: {}",
+                estranhos.join(", ")
+            ));
+            return Err(format!(
+                "arquivo estranho na pasta da sessão recusado: {}; \
+                 nada foi executado",
+                estranhos.join(", ")
+            ));
+        }
+        if presentes.iter().any(|nome| nome == PAWNIO_ARQUIVO)
+            && !pasta
+                .arquivos
+                .iter()
+                .any(|arquivo| arquivo.nome == PAWNIO_ARQUIVO)
+        {
+            let caminho = pasta.caminho.join(PAWNIO_ARQUIVO);
+            let arquivo =
+                abrir_travado(&caminho, PAWNIO_ARQUIVO, PAWNIO_SHA256)?;
+            pasta.arquivos.push(arquivo);
+        }
+        for arquivo in &pasta.arquivos {
+            if !presentes.iter().any(|nome| nome == &arquivo.nome) {
+                return Err(format!(
+                    "{} sumiu da pasta da sessão; nada foi executado",
+                    arquivo.nome
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Extrai sidecar + DLLs + PresentMon para a pasta nova da
+    /// sessão, tudo travado e conferido. Erro limpa a pasta.
+    fn extrair_sessao() -> Result<PastaSessao, String> {
+        let caminho = criar_pasta_sessao("sessao")?;
+        let mut pasta = PastaSessao {
+            caminho,
+            arquivos: Vec::new(),
+            limpa: false,
+        };
+        let resultado = (|| -> Result<(), String> {
+            for (nome, bytes, hash_esperado) in
+                crate::sensores_hashes::ARQUIVOS_SENSORES
+            {
+                let caminho = pasta.caminho.clone();
+                let arquivo = extrair_arquivo_travado(
+                    &caminho,
+                    nome,
+                    bytes,
+                    hash_esperado,
+                )?;
+                pasta.arquivos.push(arquivo);
+            }
+            let caminho = pasta.caminho.clone();
+            let presentmon = extrair_arquivo_travado(
+                &caminho,
+                crate::overlay::PRESENTMON_ARQUIVO,
+                PRESENTMON,
+                crate::overlay::PRESENTMON_SHA256,
+            )?;
+            pasta.arquivos.push(presentmon);
+            conferir_whitelist(&mut pasta, false)?;
+            pasta.conferir_todos()?;
+            Ok(())
+        })();
+        match resultado {
+            Ok(()) => {
+                crate::log(&format!(
+                    "componente extraído em pasta de sessão nova com \
+                     ACL restritiva e arquivos travados: {}",
+                    pasta.caminho.display()
+                ));
+                Ok(pasta)
+            }
+            Err(erro) => {
+                pasta.limpar();
+                Err(erro)
+            }
+        }
+    }
+
+    /// Instalador do PawnIO na pasta nova dele, travado e
+    /// conferido (mesmo ritual da sessão).
+    fn extrair_pawnio() -> Result<PastaSessao, String> {
+        if hash_hex(PAWNIO_INSTALADOR) != PAWNIO_SHA256 {
+            return Err(
+                "o instalador do PawnIO embutido não confere no \
+                 SHA-256; nada foi executado. Baixe o Lastro Rust \
+                 de novo."
                     .into(),
             );
         }
-        let destino = pasta.join(crate::overlay::PRESENTMON_ARQUIVO);
-        let ja_confere = std::fs::read(&destino)
-            .map(|gravado| {
-                hash_hex(&gravado) == crate::overlay::PRESENTMON_SHA256
-            })
-            .unwrap_or(false);
-        if !ja_confere {
-            let temporario =
-                pasta.join(format!("{}.novo", crate::overlay::PRESENTMON_ARQUIVO));
-            std::fs::write(&temporario, PRESENTMON)
-                .map_err(|e| format!("extrair PresentMon: {e}"))?;
-            let gravado = std::fs::read(&temporario)
-                .map_err(|e| format!("conferir PresentMon: {e}"))?;
-            if hash_hex(&gravado) != crate::overlay::PRESENTMON_SHA256 {
-                let _ = std::fs::remove_file(&temporario);
-                return Err(
-                    "a cópia extraída do PresentMon não conferiu no                      SHA-256; nada foi executado."
-                        .into(),
-                );
+        let caminho = criar_pasta_sessao("pawnio")?;
+        let mut pasta = PastaSessao {
+            caminho,
+            arquivos: Vec::new(),
+            limpa: false,
+        };
+        let resultado = (|| -> Result<(), String> {
+            let caminho = pasta.caminho.clone();
+            let arquivo = extrair_arquivo_travado(
+                &caminho,
+                PAWNIO_ARQUIVO,
+                PAWNIO_INSTALADOR,
+                PAWNIO_SHA256,
+            )?;
+            pasta.arquivos.push(arquivo);
+            conferir_whitelist(&mut pasta, true)?;
+            pasta.conferir_todos()?;
+            Ok(())
+        })();
+        match resultado {
+            Ok(()) => Ok(pasta),
+            Err(erro) => {
+                pasta.limpar();
+                Err(erro)
             }
-            if destino.exists() {
-                let _ = std::fs::remove_file(&destino);
-            }
-            std::fs::rename(&temporario, &destino)
-                .map_err(|e| format!("instalar PresentMon: {e}"))?;
         }
-        Ok(pasta)
     }
 
     // ---------------- FFI mínima ----------------
@@ -1518,6 +2274,14 @@ mod win {
             modelo: Handle,
         ) -> Handle;
         fn GetLastError() -> u32;
+        fn CreateDirectoryW(
+            nome: *const u16,
+            seguranca: *mut c_void,
+        ) -> i32;
+        fn GetFileInformationByHandle(
+            arquivo: Handle,
+            informacao: *mut ByHandleFileInformation,
+        ) -> i32;
         fn GetCurrentProcessId() -> u32;
         fn GetExitCodeProcess(processo: Handle, codigo: *mut u32) -> i32;
         fn OpenProcess(acesso: u32, herdar: i32, pid: u32) -> Handle;
@@ -1526,6 +2290,13 @@ mod win {
             flags: u32,
             buffer: *mut u16,
             tamanho: *mut u32,
+        ) -> i32;
+        fn GetProcessTimes(
+            processo: Handle,
+            criacao: *mut FileTime,
+            saida: *mut FileTime,
+            kernel: *mut FileTime,
+            usuario: *mut FileTime,
         ) -> i32;
         fn LocalFree(memoria: *mut c_void) -> *mut c_void;
     }
@@ -1552,6 +2323,14 @@ mod win {
     extern "system" {
         fn GetForegroundWindow() -> Handle;
         fn GetWindowThreadProcessId(janela: Handle, pid: *mut u32) -> u32;
+        fn GetWindowRect(janela: Handle, retangulo: *mut Rect) -> i32;
+        fn IsWindowVisible(janela: Handle) -> i32;
+        fn IsIconic(janela: Handle) -> i32;
+        fn MonitorFromWindow(janela: Handle, flags: u32) -> Handle;
+        fn GetMonitorInfoW(
+            monitor: Handle,
+            informacao: *mut MonitorInfo,
+        ) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -1576,6 +2355,36 @@ mod win {
             acao: *const Guid,
             dados: *mut WinTrustData,
         ) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        baixo: u32,
+        alto: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        esquerda: i32,
+        topo: i32,
+        direita: i32,
+        baixo: i32,
+    }
+
+    impl Rect {
+        fn tupla(&self) -> (i32, i32, i32, i32) {
+            (self.esquerda, self.topo, self.direita, self.baixo)
+        }
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        tamanho: u32,
+        monitor: Rect,
+        trabalho: Rect,
+        flags: u32,
     }
 
     #[repr(C)]
@@ -1628,6 +2437,21 @@ mod win {
         tecla: u32,
         icone_ou_monitor: Handle,
         processo: Handle,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        atributos: u32,
+        criacao: [u32; 2],
+        acesso: [u32; 2],
+        escrita: [u32; 2],
+        volume: u32,
+        tamanho_alto: u32,
+        tamanho_baixo: u32,
+        links: u32,
+        indice_alto: u32,
+        indice_baixo: u32,
     }
 
     #[repr(C)]
@@ -1935,43 +2759,17 @@ mod win {
             "Preparando o instalador oficial do PawnIO (conferindo \
              SHA-256 e assinatura)…",
         );
-        if hash_hex(PAWNIO_INSTALADOR) != PAWNIO_SHA256 {
-            return Err(
-                "o instalador do PawnIO embutido não confere no SHA-256; \
-                 nada foi executado. Baixe o Lastro Rust de novo."
-                    .into(),
-            );
-        }
-        let pasta = pasta_sensores();
-        std::fs::create_dir_all(&pasta)
-            .map_err(|e| format!("criar pasta de sensores: {e}"))?;
-        let destino = pasta.join("PawnIO_setup.exe");
-        let ja_confere = std::fs::read(&destino)
-            .map(|gravado| hash_hex(&gravado) == PAWNIO_SHA256)
-            .unwrap_or(false);
-        if !ja_confere {
-            std::fs::write(&destino, PAWNIO_INSTALADOR)
-                .map_err(|e| format!("extrair instalador do PawnIO: {e}"))?;
-            let gravado =
-                std::fs::read(&destino).map_err(|e| format!("conferir PawnIO: {e}"))?;
-            if hash_hex(&gravado) != PAWNIO_SHA256 {
-                let _ = std::fs::remove_file(&destino);
-                return Err(
-                    "a cópia do instalador do PawnIO não conferiu no \
-                     SHA-256; nada foi executado."
-                        .into(),
-                );
-            }
-        }
-        if !authenticode_valido(&destino) {
-            crate::log("PawnIO: assinatura Authenticode NÃO validou; abortando");
-            return Err(
-                "a assinatura digital do instalador do PawnIO não \
-                 validou neste Windows; por segurança, nada foi \
-                 executado. Você pode instalar o PawnIO pelo site \
+        // Pasta nova aleatória com ACL, instalador travado com
+        // FILE_SHARE_READ e hash conferido do handle (B1): nada
+        // trocável entre a conferência e o UAC.
+        let mut pasta = extrair_pawnio()?;
+        let destino = pasta.caminho.join(PAWNIO_ARQUIVO);
+        if let Err(erro) = pasta.conferir_um(PAWNIO_ARQUIVO, true) {
+            pasta.limpar();
+            return Err(format!(
+                "{erro} Você pode instalar o PawnIO pelo site \
                  oficial pawnio.eu e tentar de novo."
-                    .into(),
-            );
+            ));
         }
         crate::log("PawnIO: hash e assinatura conferidos; abrindo instalador oficial");
         definir(
@@ -1980,9 +2778,25 @@ mod win {
             "Instalador oficial do PawnIO aberto — conclua a instalação \
              na janela dele. O Lastro Rust espera aqui.",
         );
+        // Rehash + identidade imediatamente antes do runas;
+        // divergiu, aborta sem executar.
+        if let Err(erro) = pasta.conferir_todos() {
+            pasta.limpar();
+            return Err(erro);
+        }
         // Sem parâmetros: a janela oficial do PawnIO aparece para ele
         // ver e confirmar. Nada silencioso.
-        let processo = executar_elevado(&destino, "", 1)?;
+        let processo = match executar_elevado(&destino, "", 1) {
+            Ok(processo) => processo,
+            Err(erro) => {
+                pasta.limpar();
+                return Err(erro);
+            }
+        };
+        // Processo elevado subiu: a trava cumpriu o papel (o
+        // Windows protege a imagem em execução); solta para o
+        // instalador trabalhar sem o nosso handle no caminho.
+        pasta.soltar_travas();
         // Espera terminar (sem travar para sempre: teto de 10 min).
         let limite = Instant::now() + Duration::from_secs(600);
         loop {
@@ -1998,6 +2812,7 @@ mod win {
         if !processo.is_null() {
             unsafe { CloseHandle(processo) };
         }
+        pasta.limpar();
         if pawnio_instalado() {
             if let Ok(mut comp) = estado.lock() {
                 comp.pawnio_instalado = true;
@@ -2022,7 +2837,13 @@ mod win {
         /// Canal da thread leitora (dados + erro fatal do pipe).
         rx_pipe: Receiver<EventoPipe>,
         processo: Handle,
+        /// Pasta da sessão com os arquivos travados (B1): as
+        /// travas vivem a sessão inteira, PresentMon incluído.
+        pasta: PastaSessao,
         buffer: Vec<u8>,
+        /// Desde quando há linha parcial esperando o '\n' (B8).
+        buffer_desde: Option<Instant>,
+        /// Spawn do processo elevado (relógio da sessão, B8).
         inicio: Instant,
         prazos: PrazosSensores,
         ola_recebido: bool,
@@ -2039,6 +2860,15 @@ mod win {
         ultimo_quadro_sensores_ms: Option<u64>,
         /// Candidatos do último resumo do sidecar (app, pid, quadros/s).
         candidatos: Vec<(String, u32, u64)>,
+        /// Identidade (PID+nome+criação) de cada candidato,
+        /// registrada na primeira aparição no resumo (B7): se o
+        /// PID for reusado depois, a criação registrada não
+        /// casa com a do processo novo em primeiro plano.
+        /// Sai do mapa quando some do resumo.
+        identidades_candidatos: std::collections::HashMap<
+            u32,
+            crate::overlay::IdentidadeProcesso,
+        >,
         /// PID alvo já informado ao sidecar (filtro na origem).
         alvo_enviado: Option<u32>,
         tentativas_sensores: u8,
@@ -2061,8 +2891,62 @@ mod win {
         captura_pid: Option<u32>,
     }
 
-    /// Processo em primeiro plano (pid + nome do .exe), sem
-    /// privilégio: PROCESS_QUERY_LIMITED_INFORMATION basta.
+    /// Nome do .exe + hora de criação (unix ms) de um PID, sem
+    /// privilégio: PROCESS_QUERY_LIMITED_INFORMATION basta para
+    /// `QueryFullProcessImageNameW` e `GetProcessTimes`.
+    /// `None` = não deu para abrir o processo; nome vazio ou
+    /// criação `None` = aquela leitura falhou (quem chama
+    /// decide; no caminho exigente, é fail-closed).
+    fn ler_processo(pid: u32) -> Option<(String, Option<u64>)> {
+        unsafe {
+            let processo = OpenProcess(0x1000, 0, pid);
+            if processo.is_null() {
+                return None;
+            }
+            let mut buffer = vec![0u16; 1024];
+            let mut tamanho = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                processo,
+                0,
+                buffer.as_mut_ptr(),
+                &mut tamanho,
+            );
+            let nome = if ok == 0 {
+                String::new()
+            } else {
+                let caminho = String::from_utf16_lossy(
+                    &buffer[..(tamanho as usize).min(buffer.len())],
+                );
+                caminho
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let mut criacao = FileTime::default();
+            let mut saida = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut usuario = FileTime::default();
+            let tempos_ok = GetProcessTimes(
+                processo,
+                &mut criacao,
+                &mut saida,
+                &mut kernel,
+                &mut usuario,
+            );
+            CloseHandle(processo);
+            let criacao_unix_ms = if tempos_ok == 0 {
+                None
+            } else {
+                filetime_para_unix_ms(
+                    ((criacao.alto as u64) << 32) | criacao.baixo as u64,
+                )
+            };
+            Some((nome, criacao_unix_ms))
+        }
+    }
+
+    /// Processo em primeiro plano (pid + nome do .exe).
     fn processo_primeiro_plano() -> Option<(u32, String)> {
         unsafe {
             let janela = GetForegroundWindow();
@@ -2074,30 +2958,92 @@ mod win {
             if pid == 0 {
                 return None;
             }
-            let processo = OpenProcess(0x1000, 0, pid);
-            if processo.is_null() {
-                return Some((pid, String::new()));
-            }
-            let mut buffer = vec![0u16; 1024];
-            let mut tamanho = buffer.len() as u32;
-            let ok = QueryFullProcessImageNameW(
-                processo,
-                0,
-                buffer.as_mut_ptr(),
-                &mut tamanho,
-            );
-            CloseHandle(processo);
-            if ok == 0 {
-                return Some((pid, String::new()));
-            }
-            let caminho =
-                String::from_utf16_lossy(&buffer[..tamanho as usize]);
-            let nome = caminho
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let nome = ler_processo(pid)
+                .map(|(nome, _)| nome)
+                .unwrap_or_default();
             Some((pid, nome))
+        }
+    }
+
+    /// Identidade completa de um candidato que apresentou
+    /// quadros: relê nome + criação do PID e só aceita se o
+    /// nome ainda é o que o sidecar viu e a criação foi
+    /// medida. PID reusado por outro processo (nome ou
+    /// criação diferentes) não herda os quadros.
+    fn identidade_candidato(
+        pid: u32,
+        nome_esperado: &str,
+    ) -> Option<crate::overlay::IdentidadeProcesso> {
+        let (nome, criacao) = ler_processo(pid)?;
+        if nome.is_empty()
+            || !nome.eq_ignore_ascii_case(nome_esperado.trim())
+        {
+            return None;
+        }
+        criacao.map(|criacao| {
+            crate::overlay::IdentidadeProcesso::nova(
+                pid,
+                &nome,
+                Some(criacao),
+            )
+        })
+    }
+
+    /// Primeiro plano para o modo "só com jogo" (B7):
+    /// identidade completa (PID+nome+criação via
+    /// `GetProcessTimes`) e se a janela cobre o monitor
+    /// (fullscreen/borderless). `fullscreen = None` quando não
+    /// deu para medir (retângulo/monitor ilegíveis) — o
+    /// caminho exigente recusa em vez de chutar.
+    fn frente_exigente(
+    ) -> Option<(crate::overlay::IdentidadeProcesso, Option<bool>)> {
+        unsafe {
+            let janela = GetForegroundWindow();
+            if janela.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(janela, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let (nome, criacao) = ler_processo(pid)?;
+            if nome.is_empty() {
+                return None;
+            }
+            let identidade = crate::overlay::IdentidadeProcesso::nova(
+                pid, &nome, criacao,
+            );
+            // Minimizada/invisível não é jogo em tela cheia.
+            if IsWindowVisible(janela) == 0 || IsIconic(janela) != 0 {
+                return Some((identidade, Some(false)));
+            }
+            let mut retangulo = Rect::default();
+            if GetWindowRect(janela, &mut retangulo) == 0 {
+                return Some((identidade, None));
+            }
+            // MONITOR_DEFAULTTONEAREST = 2: o monitor da janela.
+            let monitor = MonitorFromWindow(janela, 2);
+            if monitor.is_null() {
+                return Some((identidade, None));
+            }
+            let mut info = MonitorInfo {
+                tamanho: std::mem::size_of::<MonitorInfo>() as u32,
+                monitor: Rect::default(),
+                trabalho: Rect::default(),
+                flags: 0,
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0
+                || info.monitor.direita <= info.monitor.esquerda
+                || info.monitor.baixo <= info.monitor.topo
+            {
+                return Some((identidade, None));
+            }
+            let cobre = crate::overlay::janela_cobre_monitor(
+                retangulo.tupla(),
+                info.monitor.tupla(),
+            );
+            Some((identidade, Some(cobre)))
         }
     }
 
@@ -2140,9 +3086,39 @@ mod win {
                 self.pipe_comandos = std::ptr::null_mut();
             }
             if !self.processo.is_null() {
+                // Espera curta o elevado sair pelos pipes fechados
+                // (ele restaura os fans nesse caminho) antes de
+                // arquivar o log e apagar a pasta da sessão.
+                for _ in 0..20 {
+                    if processo_terminou(self.processo).is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if processo_terminou(self.processo).is_none() {
+                    crate::log(
+                        "componente elevado ainda não encerrou após                          fechar os pipes; watchdog dele (pai/pipe)                          encerra, pasta da sessão é melhor esforço",
+                    );
+                }
                 unsafe { CloseHandle(self.processo) };
                 self.processo = std::ptr::null_mut();
             }
+            // Arquiva o log do sidecar, solta as travas e apaga a
+            // pasta da sessão (melhor esforço, sem seguir reparse).
+            self.pasta.limpar();
+        }
+
+        /// Trecho de diagnóstico: log da sessão (sidecar) + log
+        /// principal, últimas linhas [sensores]/[overlay].
+        fn trecho_diagnostico(&self) -> String {
+            let mut log = std::fs::read_to_string(self.pasta.caminho_log())
+                .unwrap_or_default();
+            if let Ok(principal) =
+                std::fs::read_to_string(crate::caminho_log())
+            {
+                log.push_str(&principal);
+            }
+            trecho_log_sensores(&log, 6)
         }
     }
 
@@ -2340,20 +3316,21 @@ mod win {
             definir_overlay(
                 estado,
                 crate::overlay::EstadoOverlay::Ativando,
-                "Extraindo o componente e o PresentMon oficial                  (hash conferido)…",
+                "Extraindo o componente e o PresentMon oficial \
+                 (hash conferido)…",
             );
         }
-        let pasta = extrair_sensores()?;
+        // Pasta nova aleatória com ACL, arquivos travados com
+        // FILE_SHARE_READ e whitelist conferida (B1). As travas
+        // vivem na Sessao até ela fechar.
+        let mut pasta = extrair_sessao()?;
         if quer_overlay {
-            let presentmon = pasta.join(crate::overlay::PRESENTMON_ARQUIVO);
-            if !authenticode_valido(&presentmon) {
-                crate::log(
-                    "PresentMon: assinatura Authenticode NÃO validou;                      overlay abortado",
-                );
-                return Err(
-                    "a assinatura digital do PresentMon oficial não                      validou neste Windows; por segurança, o overlay                      não foi ativado. Baixe o Lastro Rust de novo."
-                        .into(),
-                );
+            if let Err(erro) = pasta.conferir_um(
+                crate::overlay::PRESENTMON_ARQUIVO,
+                true,
+            ) {
+                pasta.limpar();
+                return Err(erro);
             }
             crate::log(&format!(
                 "PresentMon {} conferido (SHA-256 {}…, Authenticode ok)",
@@ -2361,7 +3338,22 @@ mod win {
                 &crate::overlay::PRESENTMON_SHA256[..12]
             ));
         }
-        let sidecar = pasta.join("LastroSensores.exe");
+        let sidecar = pasta.caminho.join("LastroSensores.exe");
+        let presentmon =
+            pasta.caminho.join(crate::overlay::PRESENTMON_ARQUIVO);
+        let caminho_log = pasta.caminho_log();
+        // --presentmon/--log dentro da pasta da sessão, sempre
+        // (o sidecar também recusa fora dela).
+        if !caminho_dentro_da_pasta(&pasta.caminho, &presentmon)
+            || !caminho_dentro_da_pasta(&pasta.caminho, &caminho_log)
+        {
+            pasta.limpar();
+            return Err(
+                "caminho do PresentMon/log fora da pasta da sessão; \
+                 nada foi executado"
+                    .into(),
+            );
+        }
         let token = aleatorio_hex(32);
         // Dois pipes síncronos separados por direção (0.3.4):
         // dados (sidecar -> app) e comandos (app -> sidecar).
@@ -2374,11 +3366,18 @@ mod win {
             format!(r"\\.\pipe\LastroRustDados-{sufixo}");
         let nome_comandos =
             format!(r"\\.\pipe\LastroRustComandos-{sufixo}");
-        let pipe_dados = criar_pipe(&nome_dados, true)?;
+        let pipe_dados = match criar_pipe(&nome_dados, true) {
+            Ok(pipe) => pipe,
+            Err(erro) => {
+                pasta.limpar();
+                return Err(erro);
+            }
+        };
         let pipe_comandos = match criar_pipe(&nome_comandos, false) {
             Ok(pipe) => pipe,
             Err(erro) => {
                 unsafe { CloseHandle(pipe_dados) };
+                pasta.limpar();
                 return Err(erro);
             }
         };
@@ -2390,10 +3389,10 @@ mod win {
             nome_comandos.trim_start_matches(r"\\.\pipe\"),
             token,
             unsafe { GetCurrentProcessId() },
-            crate::caminho_log().display(),
+            caminho_log.display(),
             if quer_sensores { 1 } else { 0 },
             if quer_overlay { 1 } else { 0 },
-            pasta.join(crate::overlay::PRESENTMON_ARQUIVO).display()
+            presentmon.display()
         );
         let quem = match (quer_sensores, quer_overlay) {
             (true, true) => "sensores completos e overlay",
@@ -2405,7 +3404,9 @@ mod win {
                 estado,
                 EstadoSensores::AguardandoUac,
                 format!(
-                    "O Windows vai pedir permissão de administrador                      (UAC) — é para {quem}. Sem aprovar, o modo                      normal continua."
+                    "O Windows vai pedir permissão de administrador \
+                     (UAC) — é para {quem}. Sem aprovar, o modo \
+                     normal continua."
                 ),
             );
         }
@@ -2414,9 +3415,30 @@ mod win {
                 estado,
                 crate::overlay::EstadoOverlay::AguardandoUac,
                 format!(
-                    "O Windows vai pedir permissão de administrador                      (UAC) — é para {quem}. Sem aprovar, o modo                      normal continua."
+                    "O Windows vai pedir permissão de administrador \
+                     (UAC) — é para {quem}. Sem aprovar, o modo \
+                     normal continua."
                 ),
             );
+        }
+        // Rehash de todos os arquivos travados + identidade dos
+        // caminhos (+ Authenticode do PresentMon) imediatamente
+        // antes do ShellExecuteExW runas; divergiu, aborta (B1).
+        // As travas seguem abertas durante a janela do UAC.
+        let conferencia = pasta.conferir_todos().and_then(|()| {
+            if quer_overlay {
+                pasta.conferir_um(crate::overlay::PRESENTMON_ARQUIVO, true)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(erro) = conferencia {
+            unsafe {
+                CloseHandle(pipe_dados);
+                CloseHandle(pipe_comandos);
+            }
+            pasta.limpar();
+            return Err(erro);
         }
         crate::log(&format!("componente elevado: pedindo UAC ({quem})"));
         let processo = match executar_elevado(&sidecar, &parametros, 0) {
@@ -2426,9 +3448,14 @@ mod win {
                     CloseHandle(pipe_dados);
                     CloseHandle(pipe_comandos);
                 }
+                pasta.limpar();
                 return Err(erro);
             }
         };
+        // Relógio da sessão conta do spawn (processo elevado de
+        // pé), independente do "olá" (B8). O tempo de UAC aberto
+        // é decisão do Leandro e não conta contra o teto.
+        let inicio_spawn = Instant::now();
         if quer_sensores {
             definir(
                 estado,
@@ -2454,6 +3481,7 @@ mod win {
             if !processo.is_null() {
                 unsafe { CloseHandle(processo) };
             }
+            pasta.limpar();
             return Err(erro);
         }
         crate::log("componente elevado conectado aos pipes (dados+comandos)");
@@ -2465,8 +3493,10 @@ mod win {
             pipe_comandos,
             rx_pipe,
             processo,
+            pasta,
             buffer: Vec::new(),
-            inicio: Instant::now(),
+            buffer_desde: None,
+            inicio: inicio_spawn,
             prazos: PrazosSensores::novo(0),
             ola_recebido: false,
             token,
@@ -2480,6 +3510,7 @@ mod win {
             ultimo_sinal_overlay_ms: 0,
             ultimo_quadro_sensores_ms: None,
             candidatos: Vec::new(),
+            identidades_candidatos: std::collections::HashMap::new(),
             alvo_enviado: None,
             tentativas_sensores: 0,
             tentativas_overlay: 0,
@@ -2540,16 +3571,31 @@ mod win {
         // fica no buffer para o próximo pedaço.
         let mut linhas = dividir_linhas_completas(&mut sessao.buffer);
         sessao.ritmo_linhas += linhas.len() as u64;
+        // Linha parcial tem teto de tamanho e prazo (B8):
+        // estourou, encerra o elevado com etapa + log (o
+        // chamador monta o diagnóstico), em vez de descartar em
+        // silêncio e seguir com um canal que não se sabe o que é.
+        if sessao.buffer.is_empty() {
+            sessao.buffer_desde = None;
+        } else if sessao.buffer_desde.is_none() {
+            sessao.buffer_desde = Some(Instant::now());
+        }
+        let idade_parcial_ms = sessao
+            .buffer_desde
+            .map(|desde| desde.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        if let Some(motivo) =
+            linha_parcial_expirada(sessao.buffer.len(), idade_parcial_ms)
+        {
+            registrar_ritmo_pipe(sessao);
+            return Err(format!(
+                "linha parcial do componente estourou o {motivo} \
+                 ({} bytes sem fim há {}s); sessão elevada encerrada",
+                sessao.buffer.len(),
+                idade_parcial_ms / 1000
+            ));
+        }
         if linhas.is_empty() {
-            if sessao.buffer.len() > MAX_QUADRO_BYTES {
-                // Linha gigante sem fim: descarta e segue (o canal
-                // de sensores se recupera no próximo quadro).
-                crate::log(
-                    "pipe: linha gigante sem fim descartada para \
-                     destravar o canal",
-                );
-                sessao.buffer.clear();
-            }
             // Ritmo sai mesmo sem linhas (0.3.4): janela zerada
             // no log é a prova de que o fluxo parou — antes o
             // retorno antecipado pulava o resumo e o log ficava
@@ -2683,8 +3729,35 @@ mod win {
         if let Some(candidatos) = validar_candidatos(texto) {
             let agora = sessao.agora_ms();
             sessao.ultimo_sinal_ms = agora;
-            sessao.ultimo_sinal_overlay_ms = agora;
-            sessao.tentativas_overlay = 0;
+            // Heartbeat do overlay exige CSV/cabeçalho recente do
+            // PresentMon (B8): resumo de candidatos com o
+            // PresentMon mudo não renova nem zera tentativas.
+            if candidatos_csv_recente(texto) {
+                sessao.ultimo_sinal_overlay_ms = agora;
+                sessao.tentativas_overlay = 0;
+            }
+            // B7: registra a identidade de quem apareceu agora
+            // (nome relido + criação); quem já estava mantém a
+            // identidade da primeira aparição, e quem sumiu do
+            // resumo sai do mapa. Sem identidade medida, o
+            // candidato simplesmente não entra (fail-closed no
+            // modo só com jogo).
+            sessao.identidades_candidatos.retain(|pid, identidade| {
+                candidatos.iter().any(|(nome, p, _)| {
+                    p == pid && nome.eq_ignore_ascii_case(&identidade.nome)
+                })
+            });
+            for (nome, pid, _) in &candidatos {
+                if !sessao.identidades_candidatos.contains_key(pid) {
+                    if let Some(identidade) =
+                        identidade_candidato(*pid, nome)
+                    {
+                        sessao
+                            .identidades_candidatos
+                            .insert(*pid, identidade);
+                    }
+                }
+            }
             sessao.candidatos = candidatos;
             return;
         }
@@ -2806,7 +3879,10 @@ mod win {
         };
         let agora = sessao.agora_ms();
         sessao.ultimo_sinal_ms = agora;
+        // Lote de quadros é CSV de verdade atravessando: renova o
+        // heartbeat do overlay e zera as tentativas (B8).
         sessao.ultimo_sinal_overlay_ms = agora;
+        sessao.tentativas_overlay = 0;
         sessao.ritmo_quadros += quadros.len() as u64;
         for quadro in quadros {
             if sessao.captura_pid == Some(quadro.pid) {
@@ -2860,20 +3936,65 @@ mod win {
         });
         // Candidatos vêm do resumo 1x/s do sidecar (filtro na
         // origem: só quadros do alvo atravessam o pipe).
-        let recentes: Vec<(u32, String, u64)> = sessao
-            .candidatos
-            .iter()
-            .map(|(nome, pid, _)| (*pid, nome.clone(), agora))
-            .collect();
-        let frente = processo_primeiro_plano();
-        let alvo = crate::overlay::escolher_alvo(
-            frente
-                .as_ref()
-                .map(|(pid, nome)| (*pid, nome.as_str())),
-            &recentes,
-            agora,
-            so_jogo,
-        );
+        let alvo = if so_jogo {
+            // B7 fail-closed: "só com jogo" exige janela
+            // cobrindo o monitor (fullscreen/borderless) e
+            // identidade completa (PID+nome+criação) casando
+            // com quem apresentou. Sem medir fullscreen ou
+            // criação, não escolhe alvo — vídeo em janela,
+            // navegador ou PID reusado não ligam o overlay.
+            // A identidade do candidato é a registrada na
+            // primeira aparição no resumo (não relida agora:
+            // reler casaria sempre com a frente, mesmo com o
+            // PID reusado por outra encarnação do mesmo .exe).
+            let frente = frente_exigente();
+            let recentes: Vec<(
+                crate::overlay::IdentidadeProcesso,
+                u64,
+            )> = match &frente {
+                Some((identidade, _)) => sessao
+                    .candidatos
+                    .iter()
+                    .filter(|(_, pid, _)| *pid == identidade.pid)
+                    .filter_map(|(nome, pid, _)| {
+                        sessao
+                            .identidades_candidatos
+                            .get(pid)
+                            .filter(|registrada| {
+                                nome.eq_ignore_ascii_case(
+                                    &registrada.nome,
+                                )
+                            })
+                            .map(|registrada| (registrada.clone(), agora))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            alvo_so_jogo_exigente(
+                frente
+                    .as_ref()
+                    .map(|(identidade, fullscreen)| {
+                        (identidade, *fullscreen)
+                    }),
+                &recentes,
+                agora,
+            )
+        } else {
+            let recentes: Vec<(u32, String, u64)> = sessao
+                .candidatos
+                .iter()
+                .map(|(nome, pid, _)| (*pid, nome.clone(), agora))
+                .collect();
+            let frente = processo_primeiro_plano();
+            crate::overlay::escolher_alvo(
+                frente
+                    .as_ref()
+                    .map(|(pid, nome)| (*pid, nome.as_str())),
+                &recentes,
+                agora,
+                so_jogo,
+            )
+        };
         if alvo != sessao.alvo {
             if let Some((pid, nome)) = &alvo {
                 crate::log(&format!("overlay: alvo agora é {nome} (pid {pid})"));
@@ -2930,7 +4051,8 @@ mod win {
                     comp.overlay.grafico.clear();
                     comp.overlay.mensagem = if so_jogo {
                         "Overlay ativo, aguardando um jogo em primeiro \
-                         plano (janela ou tela cheia sem bordas)."
+                         plano em tela cheia ou sem bordas cobrindo o \
+                         monitor (modo só com jogo)."
                             .into()
                     } else {
                         "Overlay ativo, aguardando um programa \
@@ -3271,6 +4393,27 @@ mod win {
                             crate::log("sensores desligados; overlay continua");
                         }
                     }
+                    // Ligar o overlay numa sessão já ativa
+                    // reconfere hash + Authenticode do PresentMon
+                    // travado antes de mandar o comando (B1): o
+                    // sidecar elevado não executa PresentMon trocado
+                    // durante a sessão só-sensores.
+                    if quer_overlay && !atual.quer_overlay {
+                        if let Err(erro) = atual.pasta.conferir_um(
+                            crate::overlay::PRESENTMON_ARQUIVO,
+                            true,
+                        ) {
+                            crate::log(&format!(
+                                "overlay recusado na sessão ativa: {erro}"
+                            ));
+                            definir_overlay(
+                                &estado,
+                                crate::overlay::EstadoOverlay::Erro,
+                                erro,
+                            );
+                            quer_overlay = false;
+                        }
+                    }
                     if atual.quer_overlay != quer_overlay {
                         escrever_pipe(
                             atual.pipe_comandos,
@@ -3296,6 +4439,7 @@ mod win {
                             atual.alvo = None;
                             atual.alvo_enviado = None;
                             atual.candidatos.clear();
+                            atual.identidades_candidatos.clear();
                             atual.janelas.clear();
                             atual.captura_pid = None;
                             definir_overlay(
@@ -3365,7 +4509,7 @@ mod win {
                         0
                     };
                     let codigo_morte = processo_terminou(atual.processo);
-                    let acoes = decidir_falhas(
+                    let mut acoes = decidir_falhas(
                         atual.quer_sensores,
                         expirado.is_some(),
                         atual.tentativas_sensores,
@@ -3376,11 +4520,24 @@ mod win {
                         codigo_morte.is_some(),
                     );
 
+                    // Teto do spawn independente do "olá" (B8):
+                    // conectou e calou (ou nunca se apresentou) por
+                    // 90 s desde que o elevado subiu = encerra o
+                    // elevado, com etapa + trecho do log abaixo.
+                    if spawn_sem_ola_expirado(agora, atual.ola_recebido) {
+                        acoes.matar_sessao = true;
+                    }
                     if acoes.matar_sessao {
                         falha_fatal = Some(match codigo_morte {
                             Some(codigo) => format!(
                                 "o componente elevado fechou sozinho \
                                  (código {codigo})."
+                            ),
+                            None if !atual.ola_recebido => format!(
+                                "o componente elevado não se apresentou \
+                                 em {} segundos desde que subiu; sessão \
+                                 encerrada.",
+                                PRAZO_OLA_MS / 1000
                             ),
                             None => format!(
                                 "o componente parou de responder por \
@@ -3388,6 +4545,25 @@ mod win {
                                 SILENCIO_GERAL_MS / 1000
                             ),
                         });
+                    }
+
+                    // Reiniciar o overlay executa o PresentMon de
+                    // novo: reconfere hash + Authenticode antes do
+                    // comando (B1); divergiu, erro final do overlay
+                    // sem executar nada trocado.
+                    let mut overlay_erro_especifico: Option<String> = None;
+                    if acoes.reiniciar_overlay {
+                        if let Err(erro) = atual.pasta.conferir_um(
+                            crate::overlay::PRESENTMON_ARQUIVO,
+                            true,
+                        ) {
+                            crate::log(&format!(
+                                "reinício do overlay recusado: {erro}"
+                            ));
+                            acoes.reiniciar_overlay = false;
+                            acoes.erro_final_overlay = true;
+                            overlay_erro_especifico = Some(erro);
+                        }
                     }
 
                     // --- Canal sensores: reinicia só ele ---
@@ -3429,10 +4605,7 @@ mod win {
                             ),
                         );
                     } else if acoes.erro_final_sensores {
-                        let trecho =
-                            std::fs::read_to_string(crate::caminho_log())
-                                .map(|log| trecho_log_sensores(&log, 6))
-                                .unwrap_or_default();
+                        let trecho = atual.trecho_diagnostico();
                         let mensagem = mensagem_erro_diagnostico(
                             "os sensores pararam de responder e não \
                              voltaram após os reinícios automáticos. \
@@ -3485,14 +4658,17 @@ mod win {
                             ),
                         );
                     } else if acoes.erro_final_overlay {
-                        let trecho =
-                            std::fs::read_to_string(crate::caminho_log())
-                                .map(|log| trecho_log_sensores(&log, 6))
-                                .unwrap_or_default();
+                        let trecho = atual.trecho_diagnostico();
+                        let base = overlay_erro_especifico
+                            .clone()
+                            .unwrap_or_else(|| {
+                                "o overlay parou de responder e não \
+                                 voltou após os reinícios automáticos. \
+                                 Os sensores continuam funcionando."
+                                    .to_string()
+                            });
                         let mensagem = mensagem_erro_diagnostico(
-                            "o overlay parou de responder e não voltou \
-                             após os reinícios automáticos. Os sensores \
-                             continuam funcionando.",
+                            &base,
                             "captura de quadros (PresentMon)",
                             &trecho,
                         );
@@ -3526,9 +4702,7 @@ mod win {
                     // linhas [sensores]/[overlay] do log, na tela.
                     let etapa = atual.ultima_etapa.clone();
                     let decorrido = atual.inicio.elapsed().as_secs();
-                    let trecho = std::fs::read_to_string(crate::caminho_log())
-                        .map(|log| trecho_log_sensores(&log, 6))
-                        .unwrap_or_default();
+                    let trecho = atual.trecho_diagnostico();
                     crate::log(&format!(
                         "sessão do componente encerrada após {decorrido}s; \
                          etapa: {etapa}; motivo: {erro}"
@@ -4117,6 +5291,226 @@ mod testes {
         assert!(!ok);
         assert!(mensagem_fan(r#"{"tipo":"estado","texto":"x"}"#).is_none());
         assert!(mensagem_fan("lixo").is_none());
+    }
+
+    #[test]
+    fn comando_fan_carrega_marca_do_piso() {
+        // B5: a marca explícita viaja no comando; o sidecar impõe
+        // o piso mesmo para quem falar direto com o pipe.
+        let sem_marca =
+            montar_comando_fan("/lpc/x|/c/0", 50.0, false).unwrap();
+        let bruto: serde_json::Value =
+            serde_json::from_str(sem_marca.trim()).unwrap();
+        assert_eq!(bruto["permitir_abaixo_do_piso"], false);
+        let com_marca =
+            montar_comando_fan("/lpc/x|/c/0", 10.0, true).unwrap();
+        let bruto: serde_json::Value =
+            serde_json::from_str(com_marca.trim()).unwrap();
+        assert_eq!(bruto["percentual"], 10);
+        assert_eq!(bruto["permitir_abaixo_do_piso"], true);
+    }
+
+    #[test]
+    fn whitelist_da_pasta_de_sessao() {
+        // B1: 15 do sidecar + PresentMon + PawnIO; resto é estranho.
+        for (nome, _, _) in crate::sensores_hashes::ARQUIVOS_SENSORES {
+            assert!(arquivo_sessao_permitido(nome), "{nome}");
+        }
+        assert_eq!(
+            crate::sensores_hashes::ARQUIVOS_SENSORES.len(),
+            15
+        );
+        assert!(arquivo_sessao_permitido(
+            crate::overlay::PRESENTMON_ARQUIVO
+        ));
+        assert!(arquivo_sessao_permitido(PAWNIO_ARQUIVO));
+        assert!(!arquivo_sessao_permitido("evil.dll"));
+        assert!(!arquivo_sessao_permitido("LastroSensores.exe.novo"));
+        assert!(!arquivo_sessao_permitido("sensores.log"));
+        let presentes = [
+            "LastroSensores.exe",
+            "plantada.dll",
+            crate::overlay::PRESENTMON_ARQUIVO,
+            "outra.exe",
+        ];
+        assert_eq!(
+            arquivos_estranhos(presentes.iter().copied()),
+            vec!["outra.exe", "plantada.dll"]
+        );
+        assert!(arquivos_estranhos(
+            ["LastroSensores.exe", PAWNIO_ARQUIVO].iter().copied()
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn caminho_dentro_da_pasta_da_sessao() {
+        let pasta = Path::new("/dados/sensores/sessao-abc");
+        assert!(caminho_dentro_da_pasta(
+            pasta,
+            Path::new("/dados/sensores/sessao-abc/sensores.log")
+        ));
+        assert!(caminho_dentro_da_pasta(
+            pasta,
+            Path::new("/dados/sensores/sessao-abc/./PresentMon.exe")
+        ));
+        // Fora, prefixo parecido e escape com ".." recusados.
+        assert!(!caminho_dentro_da_pasta(
+            pasta,
+            Path::new("/dados/sensores/outra/sensores.log")
+        ));
+        assert!(!caminho_dentro_da_pasta(
+            pasta,
+            Path::new("/dados/sensores/sessao-abc2/sensores.log")
+        ));
+        assert!(!caminho_dentro_da_pasta(
+            pasta,
+            Path::new("/dados/sensores/sessao-abc/../evil.exe")
+        ));
+        assert!(!caminho_dentro_da_pasta(pasta, pasta));
+    }
+
+    #[test]
+    fn teto_do_spawn_sem_ola() {
+        // B8: 90 s do spawn sem o "olá" expira, tenha conectado
+        // ou não; com olá, quem manda é o heartbeat.
+        assert!(!spawn_sem_ola_expirado(PRAZO_OLA_MS, false));
+        assert!(spawn_sem_ola_expirado(PRAZO_OLA_MS + 1, false));
+        assert!(!spawn_sem_ola_expirado(PRAZO_OLA_MS + 60_000, true));
+    }
+
+    #[test]
+    fn linha_parcial_tem_teto_de_tamanho_e_prazo() {
+        assert_eq!(linha_parcial_expirada(0, 999_999), None);
+        assert_eq!(linha_parcial_expirada(100, LIMITE_LINHA_PARCIAL_MS), None);
+        assert_eq!(
+            linha_parcial_expirada(100, LIMITE_LINHA_PARCIAL_MS + 1),
+            Some("prazo")
+        );
+        assert_eq!(
+            linha_parcial_expirada(MAX_QUADRO_BYTES + 1, 0),
+            Some("teto de tamanho")
+        );
+    }
+
+    #[test]
+    fn filetime_vira_unix_ms_ou_nada() {
+        // 2026-12-28T12:00:00Z = 1798459200000 ms unix.
+        let filetime = 116_444_736_000_000_000u64
+            + 1_798_459_200_000u64 * 10_000;
+        assert_eq!(filetime_para_unix_ms(filetime), Some(1_798_459_200_000));
+        assert_eq!(filetime_para_unix_ms(0), None);
+        assert_eq!(filetime_para_unix_ms(116_444_736_000_000_000), None);
+        assert_eq!(filetime_para_unix_ms(1), None);
+    }
+
+    #[test]
+    fn so_jogo_exigente_fail_closed() {
+        use crate::overlay::IdentidadeProcesso;
+        let frente = IdentidadeProcesso::nova(4242, "Jogo.exe", Some(1_000));
+        let recentes = vec![(
+            IdentidadeProcesso::nova(4242, "jogo.exe", Some(1_000)),
+            9_500u64,
+        )];
+        // Fullscreen + identidade completa casando: alvo.
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&frente, Some(true))),
+                &recentes,
+                10_000
+            ),
+            Some((4242, "jogo.exe".to_string()))
+        );
+        // Janela (não cobre o monitor): sem alvo.
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&frente, Some(false))),
+                &recentes,
+                10_000
+            ),
+            None
+        );
+        // Fullscreen não medido: fail-closed.
+        assert_eq!(
+            alvo_so_jogo_exigente(Some((&frente, None)), &recentes, 10_000),
+            None
+        );
+        // Criação da frente não medida: fail-closed, mesmo
+        // com candidato completo.
+        let sem_criacao =
+            IdentidadeProcesso::nova(4242, "Jogo.exe", None);
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&sem_criacao, Some(true))),
+                &recentes,
+                10_000
+            ),
+            None
+        );
+        // Candidato sem criação medida não prova identidade.
+        let recentes_sem_criacao = vec![(
+            IdentidadeProcesso::nova(4242, "Jogo.exe", None),
+            9_500u64,
+        )];
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&frente, Some(true))),
+                &recentes_sem_criacao,
+                10_000
+            ),
+            None
+        );
+        // PID reusado (mesmo nome, criação diferente): sem alvo.
+        let reusado =
+            IdentidadeProcesso::nova(4242, "Jogo.exe", Some(5_000));
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&reusado, Some(true))),
+                &recentes,
+                10_000
+            ),
+            None
+        );
+        // Denylist continua valendo mesmo fullscreen.
+        let chrome =
+            IdentidadeProcesso::nova(777, "chrome.exe", Some(1_000));
+        let recentes_chrome = vec![(chrome.clone(), 9_500u64)];
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&chrome, Some(true))),
+                &recentes_chrome,
+                10_000
+            ),
+            None
+        );
+        // Sem frente ou quadro velho: sem alvo.
+        assert_eq!(alvo_so_jogo_exigente(None, &recentes, 10_000), None);
+        assert_eq!(
+            alvo_so_jogo_exigente(
+                Some((&frente, Some(true))),
+                &recentes,
+                20_000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn candidatos_so_renovam_overlay_com_csv_recente() {
+        // B8: resumo sem CSV recente não é heartbeat do overlay.
+        assert!(candidatos_csv_recente(
+            r#"{"tipo":"candidatos","csv_recente":true,"lista":[]}"#
+        ));
+        assert!(!candidatos_csv_recente(
+            r#"{"tipo":"candidatos","csv_recente":false,"lista":[]}"#
+        ));
+        assert!(!candidatos_csv_recente(
+            r#"{"tipo":"candidatos","lista":[]}"#
+        ));
+        assert!(!candidatos_csv_recente(
+            r#"{"tipo":"quadros","csv_recente":true}"#
+        ));
+        assert!(!candidatos_csv_recente("lixo"));
     }
 
 }

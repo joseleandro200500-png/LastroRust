@@ -44,21 +44,152 @@ pub const INTERVALO_AMOSTRA_SEG: u64 = 5;
 // Pastas e log
 // ---------------------------------------------------------------------
 
+/// Pasta de dados do app — mesma regra do instalador e de
+/// `atualizacao::pasta_dados_unificada` (0.9.1):
+///
+/// - **Windows:** `SHGetKnownFolderPath(FOLDERID_LocalAppData)`
+///   + `LastroRust`, fail-closed. Variável de ambiente
+///   (`LOCALAPPDATA`/`APPDATA`) NÃO é confiável (quem lança o
+///   processo pode adulterá-la e redirecionar log/config/
+///   atualização), então ela não entra no Windows.
+/// - **Fora do Windows** (testes/desenvolvimento): reserva
+///   documentada — `LOCALAPPDATA`/`APPDATA` somente se
+///   absolutos.
+/// - Se nem isso der: pasta absoluta ao lado do executável, ou
+///   na pasta temporária do sistema — **nunca** caminho
+///   relativo solto ("." / "LastroRust-dados" dependeria do
+///   diretório de trabalho de quem lançou o processo). Se a
+///   reserva não for gravável, criar a pasta falha de forma
+///   visível para quem chama, em vez de gravar no lugar errado.
 pub fn pasta_dados() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local).join("LastroRust");
+    #[cfg(windows)]
+    let conhecida = local_appdata_conhecido();
+    #[cfg(not(windows))]
+    let conhecida: Option<PathBuf> = None;
+    let ambiente: Vec<Option<String>> = ["LOCALAPPDATA", "APPDATA"]
+        .iter()
+        .map(|nome| std::env::var(nome).ok())
+        .collect();
+    escolher_pasta_dados(
+        conhecida,
+        &ambiente,
+        // No Windows o ambiente não é fonte confiável.
+        cfg!(not(windows)),
+        std::env::current_exe().ok(),
+        std::env::temp_dir(),
+    )
+}
+
+/// Decisão pura da pasta de dados (testável em qualquer
+/// sistema). `conhecida` é o LocalAppData vindo do sistema
+/// operacional; `confiar_ambiente` só é verdadeiro fora do
+/// Windows. O resultado é sempre absoluto (ou, no último
+/// recurso inalcançável na prática, enraizado — nunca
+/// relativo ao diretório de trabalho).
+fn escolher_pasta_dados(
+    conhecida: Option<PathBuf>,
+    ambiente: &[Option<String>],
+    confiar_ambiente: bool,
+    executavel: Option<PathBuf>,
+    temporaria: PathBuf,
+) -> PathBuf {
+    if let Some(local) = conhecida.filter(|p| p.is_absolute()) {
+        return local.join("LastroRust");
+    }
+    if confiar_ambiente {
+        for valor in ambiente.iter().flatten() {
+            let caminho = PathBuf::from(valor.trim());
+            if caminho.is_absolute() {
+                return caminho.join("LastroRust");
+            }
         }
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("LastroRust");
-        }
+    if let Some(pasta) = executavel
+        .as_deref()
+        .and_then(|exe| exe.parent())
+        .filter(|p| p.is_absolute())
+    {
+        return pasta.join("LastroRust-dados");
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("LastroRust-dados")))
-        .unwrap_or_else(|| PathBuf::from("LastroRust-dados"))
+    if temporaria.is_absolute() {
+        return temporaria.join("LastroRust-dados");
+    }
+    // Inalcançável na prática (current_exe é absoluto no
+    // Windows e temp_dir é absoluto fora dele); enraizado
+    // para nunca virar caminho relativo silencioso.
+    PathBuf::from("/LastroRust-dados")
+}
+
+/// `SHGetKnownFolderPath(FOLDERID_LocalAppData)` — caminho
+/// real do Windows, sem confiar em variável de ambiente.
+/// Fail-closed: erro, ponteiro nulo, texto sem terminador no
+/// teto ou caminho não absoluto devolvem `None`.
+#[cfg(windows)]
+fn local_appdata_conhecido() -> Option<PathBuf> {
+    #[repr(C)]
+    struct Guid {
+        dados1: u32,
+        dados2: u16,
+        dados3: u16,
+        dados4: [u8; 8],
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            pasta: *const Guid,
+            flags: u32,
+            token: *mut std::ffi::c_void,
+            caminho: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(memoria: *mut std::ffi::c_void);
+    }
+    // {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
+    let local_appdata = Guid {
+        dados1: 0xF1B3_2785,
+        dados2: 0x6FBA,
+        dados3: 0x4FCF,
+        dados4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+    };
+    let mut bruto: *mut u16 = std::ptr::null_mut();
+    let codigo = unsafe {
+        SHGetKnownFolderPath(
+            &local_appdata,
+            0,
+            std::ptr::null_mut(),
+            &mut bruto,
+        )
+    };
+    if codigo != 0 || bruto.is_null() {
+        if !bruto.is_null() {
+            unsafe { CoTaskMemFree(bruto as *mut std::ffi::c_void) };
+        }
+        return None;
+    }
+    // Procura o terminador com teto; sem terminador, recusa.
+    let mut tamanho = 0usize;
+    let terminador = loop {
+        if tamanho > 32_768 {
+            break false;
+        }
+        if unsafe { *bruto.add(tamanho) } == 0 {
+            break true;
+        }
+        tamanho += 1;
+    };
+    let unidades = if terminador {
+        Some(unsafe { std::slice::from_raw_parts(bruto, tamanho) }.to_vec())
+    } else {
+        None
+    };
+    unsafe { CoTaskMemFree(bruto as *mut std::ffi::c_void) };
+    let unidades = unidades?;
+    use std::os::windows::ffi::OsStringExt;
+    let caminho =
+        PathBuf::from(std::ffi::OsString::from_wide(&unidades));
+    caminho.is_absolute().then_some(caminho)
 }
 
 pub fn caminho_log() -> PathBuf {
@@ -73,19 +204,68 @@ pub fn caminho_historico() -> PathBuf {
     pasta_dados().join("historico.jsonl")
 }
 
+/// Teto do log.txt; ao passar, o atual vira log.txt.1 (substituindo
+/// o anterior) e um novo começa. Sem isso o log cresce para sempre.
+pub const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Teto de uma linha de log (mensagem gigante é cortada, não forja
+/// um arquivo inteiro).
+pub const LOG_MAX_LINHA: usize = 4096;
+
+/// Escapa quebras de linha e controles: texto vindo de fora (id de
+/// fan, comando desconhecido, nome de processo) não forja linhas
+/// novas no log nem injeta sequências de terminal.
+pub fn escapar_log(texto: &str) -> String {
+    let mut saida = String::with_capacity(texto.len());
+    for c in texto.chars() {
+        match c {
+            '\n' => saida.push_str("\\n"),
+            '\r' => saida.push_str("\\r"),
+            '\t' => saida.push_str("\\t"),
+            c if c.is_control() => {
+                saida.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => saida.push(c),
+        }
+        if saida.len() >= LOG_MAX_LINHA {
+            // Corta em fronteira de caractere e marca o corte.
+            while !saida.is_char_boundary(LOG_MAX_LINHA) {
+                saida.pop();
+            }
+            saida.truncate(LOG_MAX_LINHA);
+            saida.push_str("…[cortado]");
+            break;
+        }
+    }
+    saida
+}
+
+static TRAVA_LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Acrescenta uma linha ao log com flush imediato (melhor esforço,
-/// nunca quebra o programa).
+/// nunca quebra o programa). Rotação por tamanho e escape de
+/// quebras de linha (0.9.1).
 pub fn log(mensagem: &str) {
+    // try_lock: log chamado de dentro do hook de panic não pode
+    // travar esperando uma trava que a própria thread segura.
+    let _trava = TRAVA_LOG.try_lock().ok();
     let caminho = caminho_log();
     if let Some(pai) = caminho.parent() {
         let _ = std::fs::create_dir_all(pai);
+    }
+    if _trava.is_some() {
+        let tamanho = std::fs::metadata(&caminho).map(|m| m.len()).unwrap_or(0);
+        if tamanho > LOG_MAX_BYTES {
+            let antigo = caminho.with_extension("txt.1");
+            let _ = std::fs::remove_file(&antigo);
+            let _ = std::fs::rename(&caminho, &antigo);
+        }
     }
     if let Ok(mut arquivo) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&caminho)
     {
-        let _ = writeln!(arquivo, "[{}] {}", agora_texto(), mensagem);
+        let _ = writeln!(arquivo, "[{}] {}", agora_texto(), escapar_log(mensagem));
         let _ = arquivo.flush();
     }
 }
@@ -125,18 +305,168 @@ pub fn civil_utc_menos3(unix: u64) -> (i64, u32, u32, u32, u32, u32) {
     (ano, mes, dia, hora, minuto, segundo)
 }
 
+/// Hora civil no fuso real do sistema (0.9.1; antes era UTC-3
+/// fixo, errado fora do Recife). No Windows usa
+/// SystemTimeToTzSpecificLocalTime com o fuso configurado; fora
+/// do Windows ou em falha, cai para UTC-3.
+pub fn civil_local(unix: u64) -> (i64, u32, u32, u32, u32, u32) {
+    #[cfg(windows)]
+    {
+        if let Some(civil) = civil_local_windows(unix) {
+            return civil;
+        }
+    }
+    civil_utc_menos3(unix)
+}
+
+#[cfg(windows)]
+fn civil_local_windows(unix: u64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        ano: u16,
+        mes: u16,
+        dia_semana: u16,
+        dia: u16,
+        hora: u16,
+        minuto: u16,
+        segundo: u16,
+        milissegundo: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(
+            arquivo: *const u64,
+            sistema: *mut SystemTime,
+        ) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            fuso: *const std::ffi::c_void,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+    }
+    // FILETIME: intervalos de 100 ns desde 1601-01-01.
+    let arquivo = unix.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let mut utc = SystemTime::default();
+    let mut local = SystemTime::default();
+    unsafe {
+        if FileTimeToSystemTime(&arquivo, &mut utc) == 0 {
+            return None;
+        }
+        // Fuso NULL = fuso atual do sistema.
+        if SystemTimeToTzSpecificLocalTime(
+            std::ptr::null(),
+            &utc,
+            &mut local,
+        ) == 0
+        {
+            return None;
+        }
+    }
+    Some((
+        local.ano as i64,
+        local.mes as u32,
+        local.dia as u32,
+        local.hora as u32,
+        local.minuto as u32,
+        local.segundo as u32,
+    ))
+}
+
 pub fn agora_texto() -> String {
     data_hora_texto(agora_unix())
 }
 
 pub fn data_hora_texto(unix: u64) -> String {
-    let (ano, mes, dia, hora, minuto, segundo) = civil_utc_menos3(unix);
+    let (ano, mes, dia, hora, minuto, segundo) = civil_local(unix);
     format!("{dia:02}/{mes:02}/{ano} {hora:02}:{minuto:02}:{segundo:02}")
 }
 
 pub fn carimbo_arquivo(unix: u64) -> String {
-    let (ano, mes, dia, hora, minuto, _) = civil_utc_menos3(unix);
+    let (ano, mes, dia, hora, minuto, _) = civil_local(unix);
     format!("{ano}{mes:02}{dia:02}-{hora:02}{minuto:02}")
+}
+
+/// Temporário único por operação (pid + contador + nanos): duas
+/// gravações simultâneas nunca disputam o mesmo .tmp fixo.
+pub fn caminho_temporario_unico(caminho: &std::path::Path) -> PathBuf {
+    static CONTADOR: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let sequencia = CONTADOR.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let nome = caminho
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "arquivo".into());
+    let temporario = format!(
+        ".{nome}.tmp-{}-{sequencia}-{nanos}",
+        std::process::id()
+    );
+    match caminho.parent() {
+        Some(pai) if !pai.as_os_str().is_empty() => pai.join(temporario),
+        _ => PathBuf::from(temporario),
+    }
+}
+
+/// Grava texto sem sobrescrever arquivo existente (exportações):
+/// se o nome já existe, tenta "-2", "-3", … antes da extensão,
+/// com criação exclusiva. Devolve o caminho realmente gravado.
+pub fn escrever_sem_sobrescrever(
+    caminho: &std::path::Path,
+    conteudo: &str,
+) -> Result<PathBuf, String> {
+    escrever_bytes_sem_sobrescrever(caminho, conteudo.as_bytes())
+}
+
+pub fn escrever_bytes_sem_sobrescrever(
+    caminho: &std::path::Path,
+    conteudo: &[u8],
+) -> Result<PathBuf, String> {
+    if let Some(pai) = caminho.parent() {
+        if !pai.as_os_str().is_empty() {
+            std::fs::create_dir_all(pai)
+                .map_err(|e| format!("criar pasta de exportação: {e}"))?;
+        }
+    }
+    let tronco = caminho
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "exportacao".into());
+    let extensao = caminho
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let pai = caminho.parent().unwrap_or_else(|| std::path::Path::new(""));
+    for tentativa in 1..=100u32 {
+        let candidato = if tentativa == 1 {
+            caminho.to_path_buf()
+        } else {
+            pai.join(format!("{tronco}-{tentativa}{extensao}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidato)
+        {
+            Ok(mut arquivo) => {
+                arquivo
+                    .write_all(conteudo)
+                    .map_err(|e| format!("gravar exportação: {e}"))?;
+                arquivo
+                    .sync_all()
+                    .map_err(|e| format!("gravar exportação: {e}"))?;
+                return Ok(candidato);
+            }
+            Err(erro) if erro.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(erro) => return Err(format!("gravar exportação: {erro}")),
+        }
+    }
+    Err("já existem 100 exportações com esse nome; apague alguma e tente de novo".into())
 }
 
 // ---------------------------------------------------------------------
@@ -337,18 +667,63 @@ impl Config {
         self
     }
 
+    /// Teto de leitura do dados.json (config real tem poucos KB).
+    pub const MAX_BYTES: u64 = 1024 * 1024;
+
     pub fn carregar_de(caminho: &std::path::Path) -> Config {
+        let tamanho = match std::fs::metadata(caminho) {
+            Ok(meta) => meta.len(),
+            Err(_) => return Config::default(),
+        };
+        if tamanho > Self::MAX_BYTES {
+            Self::guardar_backup_ilegivel(caminho, "grande demais");
+            return Config::default();
+        }
         match std::fs::read_to_string(caminho) {
             Ok(texto) => match serde_json::from_str::<Config>(&texto) {
                 Ok(config) => config.validada(),
                 Err(erro) => {
-                    log(&format!(
-                        "dados.json ilegível ({erro}); usando padrões"
-                    ));
+                    // Backup ANTES de cair para o padrão: o próximo
+                    // salvamento não apaga os perfis antigos sem
+                    // deixar cópia recuperável.
+                    Self::guardar_backup_ilegivel(
+                        caminho,
+                        &format!("ilegível ({erro})"),
+                    );
                     Config::default()
                 }
             },
-            Err(_) => Config::default(),
+            Err(erro) => {
+                log(&format!("dados.json não pôde ser lido ({erro}); usando padrões"));
+                Config::default()
+            }
+        }
+    }
+
+    fn guardar_backup_ilegivel(caminho: &std::path::Path, motivo: &str) {
+        let nome = caminho
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dados.json".into());
+        let destino_base = caminho.with_file_name(format!(
+            "{nome}.ilegivel-{}",
+            carimbo_arquivo(agora_unix())
+        ));
+        match std::fs::read(caminho) {
+            Ok(bytes) => {
+                match escrever_bytes_sem_sobrescrever(&destino_base, &bytes) {
+                    Ok(destino) => log(&format!(
+                        "dados.json {motivo}; cópia guardada em {} e padrões em uso",
+                        destino.display()
+                    )),
+                    Err(erro) => log(&format!(
+                        "dados.json {motivo}; backup falhou ({erro}); padrões em uso"
+                    )),
+                }
+            }
+            Err(erro) => log(&format!(
+                "dados.json {motivo}; backup falhou ao ler ({erro}); padrões em uso"
+            )),
         }
     }
 
@@ -360,12 +735,24 @@ impl Config {
         }
         let texto = serde_json::to_string_pretty(&self.clone().validada())
             .map_err(|e| format!("montar dados.json: {e}"))?;
-        let temporario = caminho.with_extension("json.tmp");
-        std::fs::write(&temporario, texto)
-            .map_err(|e| format!("gravar configurações: {e}"))?;
-        std::fs::rename(&temporario, caminho)
-            .map_err(|e| format!("trocar configurações: {e}"))?;
-        Ok(())
+        let temporario = caminho_temporario_unico(caminho);
+        let gravacao = (|| -> Result<(), String> {
+            let mut arquivo = std::fs::File::create(&temporario)
+                .map_err(|e| format!("gravar configurações: {e}"))?;
+            arquivo
+                .write_all(texto.as_bytes())
+                .map_err(|e| format!("gravar configurações: {e}"))?;
+            arquivo
+                .sync_all()
+                .map_err(|e| format!("gravar configurações: {e}"))?;
+            drop(arquivo);
+            std::fs::rename(&temporario, caminho)
+                .map_err(|e| format!("trocar configurações: {e}"))
+        })();
+        if gravacao.is_err() {
+            let _ = std::fs::remove_file(&temporario);
+        }
+        gravacao
     }
 }
 
@@ -415,10 +802,38 @@ pub fn podar(amostras: Vec<Amostra>, agora: u64, retencao_seg: u64) -> Vec<Amost
         .collect()
 }
 
+/// Teto de leitura do histórico: 7 dias a cada 5 s ≈ 121 mil
+/// amostras (≈20 MB). Acima disso lê só a cauda (o mais recente),
+/// alinhada à próxima quebra de linha.
+pub const HISTORICO_MAX_BYTES_LEITURA: u64 = 64 * 1024 * 1024;
+
+
+fn ler_cauda_limitada(caminho: &std::path::Path, teto: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut arquivo = std::fs::File::open(caminho).ok()?;
+    let tamanho = arquivo.metadata().ok()?.len();
+    if tamanho > teto {
+        arquivo.seek(SeekFrom::Start(tamanho - teto)).ok()?;
+        let mut bytes = Vec::with_capacity(teto as usize);
+        arquivo.read_to_end(&mut bytes).ok()?;
+        // Descarta a primeira linha parcial.
+        let inicio = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[inicio..]).into_owned())
+    } else {
+        let mut texto = String::new();
+        arquivo.read_to_string(&mut texto).ok()?;
+        Some(texto)
+    }
+}
+
 pub fn carregar_historico(caminho: &std::path::Path) -> Vec<Amostra> {
-    let texto = match std::fs::read_to_string(caminho) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
+    let texto = match ler_cauda_limitada(caminho, HISTORICO_MAX_BYTES_LEITURA) {
+        Some(t) => t,
+        None => return Vec::new(),
     };
     let mut amostras: Vec<Amostra> = texto
         .lines()
@@ -439,24 +854,35 @@ pub fn anexar_amostra(caminho: &std::path::Path, amostra: &Amostra) -> Result<()
         .open(caminho)
         .map_err(|e| format!("abrir histórico: {e}"))?;
     writeln!(arquivo, "{linha}").map_err(|e| format!("gravar histórico: {e}"))?;
-    arquivo.flush().map_err(|e| format!("gravar histórico: {e}"))
+    arquivo
+        .sync_data()
+        .map_err(|e| format!("gravar histórico: {e}"))
 }
 
 pub fn regravar_historico(caminho: &std::path::Path, amostras: &[Amostra]) -> Result<(), String> {
     if let Some(pai) = caminho.parent() {
         let _ = std::fs::create_dir_all(pai);
     }
-    let temporario = caminho.with_extension("jsonl.tmp");
-    {
-        let mut arquivo = std::fs::File::create(&temporario)
-            .map_err(|e| format!("criar histórico temporário: {e}"))?;
-        for amostra in amostras {
-            let linha = serde_json::to_string(amostra).map_err(|e| e.to_string())?;
-            writeln!(arquivo, "{linha}").map_err(|e| format!("gravar histórico: {e}"))?;
+    let temporario = caminho_temporario_unico(caminho);
+    let gravacao = (|| -> Result<(), String> {
+        {
+            let mut arquivo = std::fs::File::create(&temporario)
+                .map_err(|e| format!("criar histórico temporário: {e}"))?;
+            for amostra in amostras {
+                let linha =
+                    serde_json::to_string(amostra).map_err(|e| e.to_string())?;
+                writeln!(arquivo, "{linha}")
+                    .map_err(|e| format!("gravar histórico: {e}"))?;
+            }
+            arquivo.sync_all().map_err(|e| e.to_string())?;
         }
-        arquivo.flush().map_err(|e| e.to_string())?;
+        std::fs::rename(&temporario, caminho)
+            .map_err(|e| format!("trocar histórico: {e}"))
+    })();
+    if gravacao.is_err() {
+        let _ = std::fs::remove_file(&temporario);
     }
-    std::fs::rename(&temporario, caminho).map_err(|e| format!("trocar histórico: {e}"))
+    gravacao
 }
 
 /// Ponto agregado do gráfico (média do balde, por métrica).
@@ -762,6 +1188,79 @@ mod testes {
     }
 
     #[test]
+    fn pasta_dados_mesma_regra_do_instalador() {
+        let exe = Some(PathBuf::from("/opt/lastro/LastroRust.exe"));
+        let temp = PathBuf::from("/tmp");
+        // Conhecida do sistema ganha do ambiente.
+        assert_eq!(
+            escolher_pasta_dados(
+                Some(PathBuf::from("/home/u/AppData/Local")),
+                &[Some("/adulterado".into())],
+                false,
+                exe.clone(),
+                temp.clone(),
+            ),
+            PathBuf::from("/home/u/AppData/Local/LastroRust")
+        );
+        // Windows (confiar_ambiente=false): ambiente ignorado,
+        // mesmo absoluto — cai na reserva ao lado do exe.
+        assert_eq!(
+            escolher_pasta_dados(
+                None,
+                &[Some("/adulterado".into()), Some("/roaming".into())],
+                false,
+                exe.clone(),
+                temp.clone(),
+            ),
+            PathBuf::from("/opt/lastro/LastroRust-dados")
+        );
+        // Fora do Windows: ambiente absoluto vale, relativo não.
+        assert_eq!(
+            escolher_pasta_dados(
+                None,
+                &[Some("relativo".into()), Some("/roaming".into())],
+                true,
+                exe.clone(),
+                temp.clone(),
+            ),
+            PathBuf::from("/roaming/LastroRust")
+        );
+        assert_eq!(
+            escolher_pasta_dados(
+                None,
+                &[Some(".".into()), Some(String::new())],
+                true,
+                exe.clone(),
+                temp.clone(),
+            ),
+            PathBuf::from("/opt/lastro/LastroRust-dados")
+        );
+        // Sem exe utilizável: temporária absoluta; nunca ".".
+        let reserva = escolher_pasta_dados(
+            None,
+            &[],
+            false,
+            Some(PathBuf::from("LastroRust.exe")),
+            temp,
+        );
+        assert_eq!(reserva, PathBuf::from("/tmp/LastroRust-dados"));
+        assert!(reserva.is_absolute());
+        // Conhecida não absoluta é recusada (fail-closed).
+        assert_eq!(
+            escolher_pasta_dados(
+                Some(PathBuf::from("relativo")),
+                &[],
+                false,
+                exe,
+                PathBuf::from("/tmp"),
+            ),
+            PathBuf::from("/opt/lastro/LastroRust-dados")
+        );
+        // A função real nunca devolve caminho relativo.
+        assert!(pasta_dados().is_absolute());
+    }
+
+    #[test]
     fn numero_pt_br() {
         assert_eq!(formatar_numero(1234.5, 1), "1.234,5");
         assert_eq!(formatar_numero(0.85, 2), "0,85");
@@ -987,6 +1486,60 @@ mod testes {
         assert_eq!(lidas.len(), 2);
         regravar_historico(&caminho, &lidas[..1]).unwrap();
         assert_eq!(carregar_historico(&caminho).len(), 1);
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn log_escapa_quebras_e_corta() {
+        assert_eq!(escapar_log("a\nb\rc"), "a\\nb\\rc");
+        assert_eq!(escapar_log("normal çã"), "normal çã");
+        assert!(!escapar_log("x\u{1b}[31m").contains('\u{1b}'));
+        let longa = escapar_log(&"a".repeat(LOG_MAX_LINHA + 500));
+        assert!(longa.len() <= LOG_MAX_LINHA + "…[cortado]".len());
+        assert!(longa.ends_with("[cortado]"));
+    }
+
+    #[test]
+    fn exportacao_nao_sobrescreve() {
+        let pasta = std::env::temp_dir()
+            .join(format!("lastro-export-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&pasta);
+        let caminho = pasta.join("historico.csv");
+        let primeiro = escrever_sem_sobrescrever(&caminho, "um").unwrap();
+        let segundo = escrever_sem_sobrescrever(&caminho, "dois").unwrap();
+        assert_eq!(primeiro, caminho);
+        assert_eq!(segundo, pasta.join("historico-2.csv"));
+        assert_eq!(std::fs::read_to_string(&primeiro).unwrap(), "um");
+        assert_eq!(std::fs::read_to_string(&segundo).unwrap(), "dois");
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn dados_ilegivel_ganha_backup_e_tmp_unico() {
+        let pasta = std::env::temp_dir()
+            .join(format!("lastro-backup-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&pasta);
+        let caminho = pasta.join("dados.json");
+        std::fs::write(&caminho, "{quebrado com perfis").unwrap();
+        let config = Config::carregar_de(&caminho);
+        assert_eq!(config.preco_kwh, preco_padrao());
+        let backups: Vec<_> = std::fs::read_dir(&pasta)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name().to_string_lossy().contains(".ilegivel-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{quebrado com perfis"
+        );
+        // Temporários nunca repetem o nome.
+        assert_ne!(
+            caminho_temporario_unico(&caminho),
+            caminho_temporario_unico(&caminho)
+        );
         let _ = std::fs::remove_dir_all(&pasta);
     }
 }

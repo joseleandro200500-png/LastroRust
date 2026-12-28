@@ -21,12 +21,12 @@ else
   echo "AVISO: sem .NET SDK; usando sensores/dist/ existente"
 fi
 
-cargo test --lib
+cargo test --lib --locked --offline
 # 1) Programa (com icone + versao embutidos via build.rs)
-cargo xwin build --release --target x86_64-pc-windows-msvc -p lastro-rust
+cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc -p lastro-rust
 cp -f target/x86_64-pc-windows-msvc/release/LastroRust.exe ./LastroRust.exe
 # 2) Instalador (embute o exe acima)
-cargo xwin build --release --target x86_64-pc-windows-msvc -p lastro-rust-instalador
+cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc -p lastro-rust-instalador
 cp -f target/x86_64-pc-windows-msvc/release/LastroRust-Instalador.exe ./LastroRust-Instalador.exe
 sha256sum ./LastroRust.exe ./LastroRust-Instalador.exe
 ls -lh ./LastroRust.exe ./LastroRust-Instalador.exe

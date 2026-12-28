@@ -5,6 +5,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Lastro Rust __VERSAO__ — Edição Leandro</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
@@ -703,6 +704,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       <div class="detalhe" id="tu-fancurva-info" style="font-size:13.5px"></div>
       <label class="interruptor"><input type="checkbox" id="tu-fancurva-ativa">
         Usar curva de fan (desligado: vale o slider Fan GPU / automático)</label>
+      <label class="interruptor"><input type="checkbox" id="tu-fan-abaixo-piso">
+        Permitir fan abaixo do piso de 20% (marca explícita
+        <b>fan_abaixo_do_piso</b>, salva no perfil; sem ela o piso de 20%
+        vale no slider manual e na curva, mesmo que a placa aceite menos)</label>
       <p class="nota">Arraste os pontos temperatura × %. Com a curva ativa, o
         programa ajusta o fan a cada segundo pela temperatura da GPU, com
         <b>failsafe: 95 °C ou mais → 100%</b>, e devolve ao automático ao fechar
@@ -1077,7 +1082,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-function enviar(obj){ if(window.ipc) window.ipc.postMessage(JSON.stringify(obj)); }
+// Nonce de sessão gerado no Rust e injetado nesta página (0.9.1):
+// todo comando IPC leva o nonce; sem ele o Rust ignora e registra.
+const NONCE_IPC = "__NONCE_IPC__";
+function enviar(obj){
+  if(window.ipc) window.ipc.postMessage(JSON.stringify(Object.assign({}, obj, {nonce: NONCE_IPC})));
+}
 function num(v, casas){ if(v===null||v===undefined||!isFinite(v)) return "sem leitura";
   return v.toLocaleString("pt-BR",{minimumFractionDigits:casas,maximumFractionDigits:casas}); }
 function bytes(b){ if(b===null||b===undefined) return "sem leitura";
@@ -1628,8 +1638,8 @@ $("cfg-iniciar").addEventListener("change", e=>{
 });
 $("cfg-abrir-pasta").addEventListener("click", ()=>enviar({cmd:"abrir-pasta-dados"}));
 $("cfg-apagar").addEventListener("click", ()=>{
-  if(confirm("Apagar todo o histórico gravado? As configurações ficam."))
-    enviar({cmd:"apagar-historico"});
+  // Confirmação nativa no Rust antes de apagar (0.9.1).
+  enviar({cmd:"apagar-historico"});
 });
 $("sobre-credito").addEventListener("click", e=>{
   e.preventDefault(); enviar({cmd:"abrir-credito"});
@@ -1828,11 +1838,8 @@ function renderSensores(SEN){
 $("s-ativar").addEventListener("click", ()=>enviar({cmd:"ativar-sensores"}));
 $("s-desativar").addEventListener("click", ()=>enviar({cmd:"desativar-sensores"}));
 $("s-pawnio-btn").addEventListener("click", ()=>{
-  if(confirm("Instalar o driver PawnIO oficial e assinado?\n\n"+
-    "Ele já vem embutido no Lastro Rust (hash e assinatura conferidos antes de abrir) "+
-    "e a janela oficial dele vai aparecer para você confirmar. "+
-    "É o driver que programas como FanControl e Libre Hardware Monitor usam para ler sensores."))
-    enviar({cmd:"instalar-pawnio"});
+  // Confirmação nativa no Rust antes de instalar (0.9.1).
+  enviar({cmd:"instalar-pawnio"});
 });
 $("sobre-lhm").addEventListener("click", e=>{ e.preventDefault(); enviar({cmd:"abrir-credito-lhm"}); });
 $("sobre-pawnio").addEventListener("click", e=>{ e.preventDefault(); enviar({cmd:"abrir-credito-pawnio"}); });
@@ -2055,7 +2062,9 @@ function renderOverlay(OV, CFG){
       " · 1% low "+num(st.low_1_fps,1)+" FPS"+
       " · 0,1% low "+num(st.low_01_fps,1)+" FPS"+
       " · frametime médio "+num(st.frametime_medio_ms,2)+" ms"+
-      " · frametime máximo "+num(st.frametime_max_ms,2)+" ms";
+      " · frametime máximo "+num(st.frametime_max_ms,2)+" ms"+
+      (st.freezes ? " · "+num(st.freezes,0)+" freeze(s) acima de 1 s incluído(s)" : "")+
+      ((r.descartados||st.descartados) ? " · "+num(r.descartados||st.descartados,0)+" quadro(s) descartado(s) por sanidade (>10 s)" : "");
   }
   if(CFG && !overlayPreenchido){
     overlayPreenchido=true;
@@ -2089,37 +2098,83 @@ const tuSeries={clock:[],tensao:[],temp:[],watts:[],fan:[],vram:[]};
 function tuEmpurrar(nome,valor){ tuSeries[nome].push(valor===undefined?null:valor);
   if(tuSeries[nome].length>90) tuSeries[nome].shift(); }
 
+// Capacidade de escrita por controle (EstadoTuning.escrita):
+// false/ausente = desabilitado fail-closed; o motivo vem em
+// estado.avisos. Sem estado ainda, nada escreve.
+function tuEscrita(){ return (tuEstado&&tuEstado.escrita)||{}; }
+function tuPodeEscrever(campo){
+  return !!(tuEstado&&tuEstado.disponivel&&tuEscrita()[campo]===true);
+}
+function tuAlgumaEscrita(){
+  return ["curva_vf","core_offset","memoria","power_limit","temp_limit",
+    "fan_manual","curva_fan","fan_automatico"].some(c=>tuPodeEscrever(c));
+}
+function tuFanAbaixoDoPiso(){ return $("tu-fan-abaixo-piso").checked; }
+// Piso efetivo do fan: maior entre o min da placa e 20%
+// (20% só cai com a marca fan_abaixo_do_piso).
+function tuPisoFan(){
+  const faixa=tuEstado&&tuEstado.fan_faixa_pct;
+  return Math.max(faixa?faixa[0]:0, tuFanAbaixoDoPiso()?0:20);
+}
+function tuFaixaFanEfetiva(){
+  const faixa=tuEstado&&tuEstado.fan_faixa_pct;
+  if(!faixa) return null;
+  const piso=tuPisoFan();
+  return piso<=faixa[1]?[piso,faixa[1]]:null;
+}
 const tuSliders=[
-  {id:"core",rotulo:"Core Clock offset",unidade:"MHz",min:-300,max:300,passo:5,
+  {id:"core",rotulo:"Core Clock offset",unidade:"MHz",passo:5,escrita:"core_offset",
+   faixa:()=>tuEstado&&tuEstado.core_offset_faixa,
    valor:()=>0, nota:"deslocamento uniforme sobre a curva VF"},
-  {id:"mem",rotulo:"Memory Clock offset",unidade:"MHz",passo:5,
+  {id:"mem",rotulo:"Memory Clock offset",unidade:"MHz",passo:5,escrita:"memoria",
    faixa:()=>tuEstado&&tuEstado.mem_offset_faixa, valor:()=>tuEstado&&tuEstado.mem_offset_mhz},
-  {id:"power",rotulo:"Power Limit",unidade:"%",passo:1,
+  {id:"power",rotulo:"Power Limit",unidade:"%",passo:1,escrita:"power_limit",
    faixa:()=>tuEstado&&tuEstado.power_limit_faixa_pct, valor:()=>tuEstado&&tuEstado.power_limit_pct},
-  {id:"temp",rotulo:"Temp Limit",unidade:"°C",passo:1,
+  {id:"temp",rotulo:"Temp Limit",unidade:"°C",passo:1,escrita:"temp_limit",
    faixa:()=>tuEstado&&tuEstado.temp_limit_faixa, valor:()=>tuEstado&&tuEstado.temp_limit_c},
-  {id:"fan",rotulo:"Fan Speed GPU (manual)",unidade:"%",passo:1,min:0,max:100,
+  {id:"fan",rotulo:"Fan Speed GPU (manual)",unidade:"%",passo:1,escrita:"fan_manual",
+   faixa:()=>tuFaixaFanEfetiva(),
+   // Valor pedido no controle (relido), não a rotação medida.
    valor:()=>{ const f=tuEstado&&tuEstado.fans&&tuEstado.fans[0];
-     return f&&f.manual?f.nivel_pct:null; },
-   nota:"automático quando desmarcado"},
+     if(!f||!f.manual) return null;
+     return f.nivel_controle_pct!==null&&f.nivel_controle_pct!==undefined
+       ?f.nivel_controle_pct:f.nivel_pct; },
+   manual:()=>{ const f=tuEstado&&tuEstado.fans&&tuEstado.fans[0];
+     return !!(f&&f.manual); },
+   nota:"automático quando desmarcado; piso de 20% sem a marca abaixo do piso"},
 ];
 function tuMontarSliders(){
   const caixa=$("tu-sliders"); caixa.innerHTML="";
   for(const s of tuSliders){
-    const faixa=s.faixa?s.faixa():(s.min!==undefined?[s.min,s.max]:null);
+    const faixaBruta=s.faixa?s.faixa():null;
+    const faixa=(faixaBruta&&faixaBruta[0]<=faixaBruta[1])?faixaBruta:null;
     const atual=s.valor?s.valor():null;
-    const habilitado=!!(tuEstado&&tuEstado.disponivel&&faixa);
+    const podeEscrever=tuPodeEscrever(s.escrita);
+    const manualMarcado=s.id==="fan"&&s.manual();
+    // Slider só habilita com escrita liberada E faixa lida;
+    // o do fan, só com "manual" marcado.
+    const habilitado=!!(podeEscrever&&faixa&&(s.id!=="fan"||manualMarcado));
+    // Checkbox manual: marcar exige fan_manual; desmarcar
+    // (voltar ao automático) exige fan_automatico.
+    const manualHabilitado=s.id==="fan"&&!!faixa&&
+      (podeEscrever||(manualMarcado&&tuPodeEscrever("fan_automatico")));
     const linha=document.createElement("div"); linha.className="tu-slider";
-    const valorInicial=atual!==null&&atual!==undefined?atual:
+    let valorInicial=atual!==null&&atual!==undefined?atual:
       (s.id==="power"?100:s.id==="fan"?50:0);
+    if(faixa) valorInicial=Math.max(faixa[0],Math.min(faixa[1],valorInicial));
+    const faixaTexto=faixa
+      ?faixa[0]+" … "+faixa[1]+" "+s.unidade+(podeEscrever?"":" · escrita desabilitada")
+      :"sem leitura/escrita no driver";
     linha.innerHTML=
       '<div class="tu-slider-cab"><span>'+esc(s.rotulo)+'</span>'+
-      '<span class="tu-slider-faixa">'+(faixa?faixa[0]+" … "+faixa[1]+" "+s.unidade:"sem leitura/escrita no driver")+'</span></div>'+
+      '<span class="tu-slider-faixa" id="tu-faixa-'+s.id+'">'+esc(faixaTexto)+'</span></div>'+
       '<div class="tu-slider-linha">'+
-      (s.id==="fan"?'<label class="tu-fan-auto"><input type="checkbox" id="tu-fan-manual" '+(atual!==null&&atual!==undefined?"checked":"")+'> manual</label>':"")+
+      (s.id==="fan"?'<label class="tu-fan-auto"><input type="checkbox" id="tu-fan-manual" '+
+        (manualMarcado?"checked ":"")+(manualHabilitado?"":"disabled")+'> manual</label>':"")+
       '<input type="range" id="tu-sl-'+s.id+'" min="'+(faixa?faixa[0]:0)+'" max="'+(faixa?faixa[1]:100)+
         '" step="'+s.passo+'" value="'+valorInicial+'" '+(habilitado?"":"disabled")+'>'+
-      '<input type="number" id="tu-num-'+s.id+'" step="'+s.passo+'" value="'+valorInicial+'" '+(habilitado?"":"disabled")+'>'+
+      '<input type="number" id="tu-num-'+s.id+'" min="'+(faixa?faixa[0]:0)+'" max="'+(faixa?faixa[1]:100)+
+        '" step="'+s.passo+'" value="'+valorInicial+'" '+(habilitado?"":"disabled")+'>'+
       '<span class="tu-unidade">'+s.unidade+'</span></div>'+
       (s.nota?'<div class="detalhe">'+esc(s.nota)+'</div>':"");
     caixa.appendChild(linha);
@@ -2130,6 +2185,13 @@ function tuMontarSliders(){
       v=Math.max(parseInt(range.min,10),Math.min(parseInt(range.max,10),v));
       numero.value=v; range.value=v;
     });
+    if(s.id==="fan"){
+      const manual=linha.querySelector("#tu-fan-manual");
+      manual.addEventListener("change",()=>{
+        const ligado=manual.checked&&tuPodeEscrever("fan_manual")&&!!tuFaixaFanEfetiva();
+        range.disabled=!ligado; numero.disabled=!ligado;
+      });
+    }
   }
 }
 function tuValorSlider(id){
@@ -2137,26 +2199,44 @@ function tuValorSlider(id){
   const v=parseInt(el.value,10); return isFinite(v)?v:null;
 }
 function tuPerfilAtual(nome){
-  const fanManual=$("tu-fan-manual")&&$("tu-fan-manual").checked;
+  const fanManual=$("tu-fan-manual")&&$("tu-fan-manual").checked&&
+    tuPodeEscrever("fan_manual");
+  const faixaFan=tuFaixaFanEfetiva();
+  const curvaFanAtiva=$("tu-fancurva-ativa").checked&&
+    tuPodeEscrever("curva_fan")&&!!faixaFan;
   return {
     nome:nome||"",
-    core_offset_mhz:tuValorSlider("core")||0,
+    // Sem escrita do núcleo, offset 0 e nenhum ponto VF:
+    // o perfil não pede o que a página desabilitou.
+    core_offset_mhz:tuPodeEscrever("core_offset")?(tuValorSlider("core")||0):0,
     mem_offset_mhz:tuValorSlider("mem"),
     power_limit_pct:tuValorSlider("power"),
     temp_limit_c:tuValorSlider("temp"),
     fan_manual_pct:fanManual?tuValorSlider("fan"):null,
-    curva_fan:$("tu-fancurva-ativa").checked?tuFanPontos.map(p=>({temp_c:p.temp_c,pct:p.pct})):[],
-    curva_vf:Object.keys(tuEditados).map(i=>({indice:parseInt(i,10),alvo_mhz:tuEditados[i]})),
+    fan_abaixo_do_piso:tuFanAbaixoDoPiso(),
+    curva_fan:curvaFanAtiva?tuFanPontos.map(p=>({temp_c:p.temp_c,
+      pct:Math.max(faixaFan[0],Math.min(faixaFan[1],p.pct))})):[],
+    curva_vf:tuPodeEscrever("curva_vf")
+      ?Object.keys(tuEditados).map(i=>({indice:parseInt(i,10),alvo_mhz:tuEditados[i]}))
+      :[],
   };
 }
+// Botões conforme estado.escrita: Aplicar/Reset só com alguma
+// escrita liberada; Reler é leitura, sempre pode. Travar
+// ponto é edição da curva VF; desfazer/limpar são locais.
+function tuAtualizarBotoes(){
+  const alguma=tuAlgumaEscrita();
+  $("tu-aplicar").disabled=!alguma;
+  $("tu-reset").disabled=!alguma;
+  $("tu-curva-travar").disabled=!tuPodeEscrever("curva_vf");
+  $("tu-fancurva-ativa").disabled=!tuPodeEscrever("curva_fan");
+  $("tu-fan-abaixo-piso").disabled=
+    !(tuPodeEscrever("fan_manual")||tuPodeEscrever("curva_fan"));
+}
 function tuAplicarComAviso(perfil, acao){
-  if(tuConfig&&tuConfig.aviso_aceito){ acao(perfil); return; }
-  const ok=confirm("Tuning de GPU mexe nos clocks da placa.\n\n"+
-    "Curva/offset agressivo pode travar o driver ou o jogo (tela preta, "+
-    "reinício do driver). Não danifica a placa dentro das faixas que ela "+
-    "expõe, mas teste em jogo e use Reset para voltar ao padrão.\n\n"+
-    "Fechar o programa restaura o padrão por padrão.\n\nContinuar?");
-  if(ok) acao(perfil);
+  // Aviso/aceite do tuning é confirmado em janela nativa no Rust
+  // na primeira aplicação (0.9.1); aqui só envia.
+  acao(perfil);
 }
 $("tu-aplicar").addEventListener("click",()=>{
   tuAplicarComAviso(tuPerfilAtual(""), p=>enviar({cmd:"tuning-aplicar",perfil:p}));
@@ -2170,7 +2250,7 @@ $("tu-curva-desfazer").addEventListener("click",()=>{
   tuDesenharCurva(); tuInfoCurva();
 });
 $("tu-curva-travar").addEventListener("click",()=>{
-  if(!tuEstado||!tuEstado.curva.length||tuSelecionado===null) return;
+  if(!tuPodeEscrever("curva_vf")||!tuEstado||!tuEstado.curva.length||tuSelecionado===null) return;
   const ponto=tuEstado.curva.find(p=>p.indice===tuSelecionado);
   if(!ponto) return;
   const alvo=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
@@ -2180,6 +2260,38 @@ $("tu-curva-travar").addEventListener("click",()=>{
   tuDesenharCurva(); tuInfoCurva();
 });
 $("tu-fancurva-ativa").addEventListener("change",tuDesenharFan);
+$("tu-fan-abaixo-piso").addEventListener("change",()=>{
+  // Reajusta slider e curva ao novo piso sem remontar a
+  // página (não perde os outros sliders editados).
+  const faixa=tuFaixaFanEfetiva();
+  const range=$("tu-sl-fan"), numero=$("tu-num-fan"),
+    manual=$("tu-fan-manual"), rotulo=$("tu-faixa-fan");
+  if(range&&numero){
+    if(faixa){
+      range.min=faixa[0]; range.max=faixa[1];
+      numero.min=faixa[0]; numero.max=faixa[1];
+      const v=Math.max(faixa[0],Math.min(faixa[1],
+        parseInt(numero.value,10)||faixa[0]));
+      range.value=v; numero.value=v;
+      const ligado=!!(manual&&manual.checked&&tuPodeEscrever("fan_manual"));
+      range.disabled=!ligado; numero.disabled=!ligado;
+      if(manual) manual.disabled=
+        !(tuPodeEscrever("fan_manual")||
+          (manual.checked&&tuPodeEscrever("fan_automatico")));
+      if(rotulo) rotulo.textContent=faixa[0]+" … "+faixa[1]+" %"+
+        (tuPodeEscrever("fan_manual")?"":" · escrita desabilitada");
+    }else{
+      range.disabled=true; numero.disabled=true;
+      if(manual) manual.disabled=true;
+      if(rotulo) rotulo.textContent="sem leitura/escrita no driver";
+    }
+  }
+  // Pontos da curva abaixo do novo piso sobem para o piso.
+  const piso=tuPisoFan();
+  tuFanPontos.forEach(p=>{ if(p.pct<piso) p.pct=piso; });
+  tuDesenharFan();
+});
+tuAtualizarBotoes();
 $("tu-manter-fechar").addEventListener("change",e=>{
   enviar({cmd:"tuning-config",manter_ao_fechar:e.target.checked});
 });
@@ -2197,7 +2309,8 @@ function tuMontarPerfis(){
       '<input type="text" id="tu-perfil-nome-'+i+'" placeholder="Nome do perfil '+(i+1)+'" value="'+
         esc(perfil?perfil.nome:"")+'">'+
       '<button class="acao secundario" data-acao="salvar">Salvar atual</button>'+
-      '<button class="acao secundario" data-acao="aplicar" '+(perfil?"":"disabled")+'>Aplicar</button>'+
+      '<button class="acao secundario" data-acao="aplicar" '+
+        (perfil&&tuAlgumaEscrita()?"":"disabled")+'>Aplicar</button>'+
       '<button class="acao secundario" data-acao="excluir" '+(perfil?"":"disabled")+'>Excluir</button>'+
       '<span class="detalhe">'+(perfil?esc(tuResumoPerfil(perfil)):"vazio")+'</span>';
     caixa.appendChild(linha);
@@ -2224,6 +2337,7 @@ function tuResumoPerfil(p){
   if(p.temp_limit_c) partes.push("temp "+p.temp_limit_c+" °C");
   if(p.fan_manual_pct!==null&&p.fan_manual_pct!==undefined) partes.push("fan "+p.fan_manual_pct+"%");
   if(p.curva_fan&&p.curva_fan.length) partes.push("curva de fan");
+  if(p.fan_abaixo_do_piso) partes.push("fan abaixo do piso de 20%");
   if(p.curva_vf&&p.curva_vf.length) partes.push(p.curva_vf.length+" ponto(s) VF");
   return partes.length?partes.join(" · "):"padrão";
 }
@@ -2309,8 +2423,9 @@ function tuInfoCurva(){
     return;
   }
   const editados=Object.keys(tuEditados).length;
-  let texto=tuEstado.curva.length+" pontos editáveis lidos da placa · "+
-    editados+" editado(s) ainda não aplicado(s).";
+  let texto=tuEstado.curva.length+" pontos lidos da placa · "+
+    editados+" editado(s) ainda não aplicado(s)."+
+    (tuPodeEscrever("curva_vf")?"":" Escrita da curva VF desabilitada — editor só de leitura (motivo nos avisos acima).");
   const sel=tuEstado.curva.find(p=>p.indice===tuSelecionado);
   if(sel){
     const alvo=tuEditados[sel.indice]!==undefined?tuEditados[sel.indice]
@@ -2341,7 +2456,7 @@ function tuPontoPerto(canvas,evento){
     tuDesenharCurva(); tuInfoCurva();
   });
   canvas.addEventListener("pointermove",e=>{
-    if(tuArrastando===null||!tuEstado) return;
+    if(tuArrastando===null||!tuEstado||!tuPodeEscrever("curva_vf")) return;
     const ponto=tuEstado.curva.find(p=>p.indice===tuArrastando); if(!ponto) return;
     const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas);
     let alvo=Math.round(esc2.freqDeY(e.clientY-ret.top)/15)*15;
@@ -2360,6 +2475,7 @@ function tuPontoPerto(canvas,evento){
     if(e.key==="ArrowLeft") pos=Math.max(0,pos-1);
     else if(e.key==="ArrowRight") pos=Math.min(ordenada.length-1,pos+1);
     else if(e.key==="ArrowUp"||e.key==="ArrowDown"){
+      if(!tuPodeEscrever("curva_vf")) return;
       const ponto=ordenada[pos];
       const atual=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
         :ponto.base_mhz+ponto.offset_mhz;
@@ -2414,9 +2530,15 @@ function tuDesenharFan(){
     ctx.beginPath(); ctx.moveTo(x,esc2.margem.t); ctx.lineTo(x,h-esc2.margem.b); ctx.stroke();
   }
   const sel=tuFanPontos[tuFanSelecionado];
+  const faixaFan=tuFaixaFanEfetiva();
   $("tu-fancurva-info").textContent=
-    (ativa?"Curva ativa ao aplicar. ":"Curva desligada (vale o slider). ")+
+    (!tuPodeEscrever("curva_fan")
+      ?"Curva de fan desabilitada — sem escrita liberada (motivo nos avisos acima). "
+      :ativa?"Curva ativa ao aplicar. ":"Curva desligada (vale o slider). ")+
     "Ponto selecionado: "+sel.temp_c+" °C → "+sel.pct+"%. "+
+    (faixaFan?"Faixa efetiva "+faixaFan[0]+"–"+faixaFan[1]+"%"+
+      (tuFanAbaixoDoPiso()?" (abaixo do piso permitido pela marca). "
+        :" (piso de 20%). "):"")+
     "Failsafe: 95 °C ou mais → 100% sempre.";
 }
 (function(){
@@ -2433,13 +2555,16 @@ function tuDesenharFan(){
       canvas.setPointerCapture(e.pointerId); tuDesenharFan(); }
   });
   canvas.addEventListener("pointermove",e=>{
-    if(tuFanArrastando===null) return;
+    if(tuFanArrastando===null||!tuPodeEscrever("curva_fan")) return;
     const ret=canvas.getBoundingClientRect(), esc2=tuEscalaFan(canvas);
     const ponto=tuFanPontos[tuFanArrastando];
     const anterior=tuFanPontos[tuFanArrastando-1], proximo=tuFanPontos[tuFanArrastando+1];
+    const faixaFan=tuFaixaFanEfetiva();
+    const pctMin=faixaFan?faixaFan[0]:tuPisoFan();
+    const pctMax=faixaFan?faixaFan[1]:100;
     ponto.temp_c=Math.round(Math.max(anterior?anterior.temp_c+1:20,
       Math.min(proximo?proximo.temp_c-1:100,esc2.tempDeX(e.clientX-ret.left))));
-    ponto.pct=Math.round(Math.max(0,Math.min(100,esc2.pctDeY(e.clientY-ret.top))));
+    ponto.pct=Math.round(Math.max(pctMin,Math.min(pctMax,esc2.pctDeY(e.clientY-ret.top))));
     // monotônica visual
     for(let i=1;i<tuFanPontos.length;i++)
       if(tuFanPontos[i].pct<tuFanPontos[i-1].pct) tuFanPontos[i].pct=tuFanPontos[i-1].pct;
@@ -2470,6 +2595,8 @@ function tuMonitoramento(){
     (G.fan_pct!==null&&G.fan_pct!==undefined?num(G.fan_pct,0)+"<small>%</small>":"sem leitura");
   $("tu-m-fan-d").textContent=fan?
     (fan.rpm!==null&&fan.rpm!==undefined?num(fan.rpm,0)+" RPM":"")+
+    (fan.nivel_controle_pct!==null&&fan.nivel_controle_pct!==undefined
+      ?" · controle pedido "+num(fan.nivel_controle_pct,0)+"%":"")+
     (fan.manual?" · manual":" · automático"):"";
   $("tu-m-vram").innerHTML=G.vram_total?num(G.vram_usada/G.vram_total*100,0)+"<small>%</small>":"sem leitura";
   $("tu-m-vram-d").textContent=G.vram_total?bytes(G.vram_usada)+" de "+bytes(G.vram_total):"";
@@ -2501,16 +2628,36 @@ window.__tuning=function(m){
     estado=(E.driver?"Driver "+E.driver+" · ":"")+
       E.curva.length+" pontos da curva VF · "+E.fans.length+" fan(s) da GPU"+
       (E.tensao_mv?" · tensão atual "+E.tensao_mv+" mV":" · tensão: sem leitura");
-    if(E.avisos&&E.avisos.length) estado+="\n⚠ "+E.avisos.join("\n⚠ ");
+    if(E.fans&&E.fans.length) estado+="\n"+E.fans.map(f=>
+      "Fan "+f.id+": "+
+      (f.nivel_pct!==null&&f.nivel_pct!==undefined?f.nivel_pct+"% medido":"sem leitura")+
+      (f.nivel_controle_pct!==null&&f.nivel_controle_pct!==undefined
+        ?" · controle pedido "+f.nivel_controle_pct+"%":"")+
+      (f.rpm!==null&&f.rpm!==undefined?" · "+f.rpm+" RPM":"")+
+      (f.min_pct!==null&&f.min_pct!==undefined&&
+       f.max_pct!==null&&f.max_pct!==undefined
+        ?" · faixa "+f.min_pct+"–"+f.max_pct+"%":"")+
+      (f.manual?" · manual":" · automático")).join("\n");
+    if(E.fan_faixa_pct) estado+="\nFaixa agregada dos fans: "+
+      E.fan_faixa_pct[0]+"–"+E.fan_faixa_pct[1]+"%";
   }
+  // Avisos sempre visíveis, disponível ou não: é neles que
+  // mora o motivo de cada controle desabilitado.
+  if(E.avisos&&E.avisos.length) estado+="\n⚠ "+E.avisos.join("\n⚠ ");
   $("tu-estado").textContent=estado;
-  $("tu-aplicar").disabled=!E.disponivel;
-  $("tu-reset").disabled=!E.disponivel;
+  tuAtualizarBotoes();
   if(m.resultado&&m.resultado.linhas){
-    $("tu-resultado").textContent=m.resultado.linhas.map(l=>
+    const cabecalho=!m.resultado.linhas.length
+      ?"Nada para aplicar nesta vez."
+      :m.resultado.tudo_ok
+        ?"✓ Tudo aplicado e relido da placa."
+        :"✗ Aplicação parcial — nem tudo foi aceito; ver as linhas abaixo.";
+    $("tu-resultado").textContent=cabecalho+"\n"+m.resultado.linhas.map(l=>
       (l.erro?"✗ ":"✓ ")+l.funcao+": pedido "+l.pedido+
       (l.erro?" — "+l.erro:" → aceito "+l.aceito)).join("\n");
-    tuEditados={};
+    // Só limpa a edição da curva se tudo entrou; parcial
+    // mantém os pontos para corrigir e tentar de novo.
+    if(m.resultado.tudo_ok) tuEditados={};
   }
   if(tuConfig){
     $("tu-manter-fechar").checked=!!tuConfig.manter_ao_fechar;

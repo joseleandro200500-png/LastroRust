@@ -13,8 +13,9 @@
 //!   comunidade open source (LACT, MIT; LibreHardwareMonitor,
 //!   MPL-2.0) e verificados por eles em Blackwell (RTX 5090).
 //!   Podem mudar entre drivers — por isso toda escrita é
-//!   read-modify-write com leitura de volta, e recusa do driver
-//!   vira erro visível, nunca sucesso fingido.
+//!   read-modify-write com leitura de volta, sanidade do layout
+//!   antes de escrever, e recusa do driver vira erro visível,
+//!   nunca sucesso fingido.
 //! - Offset de memória, power limit e temp limit: NVML oficial
 //!   (documentada). A NVIDIA diz que escrita NVML pede admin;
 //!   sem elevação o driver pode recusar — o erro aparece na
@@ -23,10 +24,29 @@
 //!   curva VF (o mesmo efeito do "core clock" do Afterburner),
 //!   somado aos offsets da curva ao aplicar.
 //!
-//! Proteções: faixa sempre vinda da placa (min/max lidos), curva
-//! monotônica imposta, aviso antes do primeiro Aplicar (página),
-//! restaurar padrão ao fechar por padrão, perfil nunca aplicado
-//! sozinho (opção desligada), failsafe de fan a 95 °C → 100%.
+//! Proteções (fail-closed, B6): faixa desconhecida desabilita o
+//! controle (sem MinMax lido não escreve memória/power/temp; fan
+//! sem min/max lidos não aceita nível manual/curva); core offset
+//! sem faixa lida do driver fica no teto conservador documentado
+//! em `CORE_OFFSET_MAX_MHZ`; curva final validada já com core
+//! offset + clamp (monotonicidade e lock sobre o que será
+//! escrito, arredondamento nunca fura o teto); sem leitura de
+//! temperatura não aplica curva/manual de fan e o tick volta ao
+//! automático; leitura acima de 120 °C é emergência (100%),
+//! nunca "sem leitura"; failsafe a 95 °C → 100% também no fan
+//! manual fixo, com piso de 20% salvo marca explícita
+//! (`fan_abaixo_do_piso`); erro de escrita no tick tem retry com
+//! backoff curto e, persistindo, volta ao automático avisando —
+//! nunca apaga a curva desistindo com fan manual baixo; reset e
+//! fechar restauram tudo que foi mexido, incluindo temp limit
+//! (original guardado ao primeiro aplicar); escrita parcial
+//! marca `aplicado` mesmo com leitura de volta falha; leitura
+//! de volta honesta (0 pontos VF relidos = erro, fan confere
+//! nível/modo relidos, subsistema ausente gera linha de erro e
+//! não grava curva como ativa); NVAPI e NVML só escrevem casados
+//! na mesma GPU por PCI bus/device; DLLs só da System32 via
+//! `LoadLibraryExW` + `LOAD_LIBRARY_SEARCH_SYSTEM32` com caminho
+//! de `GetSystemDirectoryW` (nada de nome puro nem `%SystemRoot%`).
 //! Número ausente é `None` ("sem leitura"), nunca zero inventado.
 
 use serde::{Deserialize, Serialize};
@@ -61,23 +81,168 @@ pub struct PontoEditado {
     pub alvo_mhz: i32,
 }
 
-/// Teto de offset por ponto (MHz). A faixa real vem da placa
-/// quando o driver expõe; este teto é o guarda-corpo contra
+/// Teto de offset por ponto da curva VF (MHz). A faixa real vem
+/// da tabela lida da placa; este teto é o guarda-corpo contra
 /// digitação catastrófica (ex.: 27970 em vez de 2797).
 pub const OFFSET_MAX_MHZ: i32 = 1000;
 /// Passo de frequência que a NVIDIA usa na curva.
 pub const PASSO_MHZ: i32 = 15;
+/// Faixa conservadora do offset uniforme do núcleo quando o
+/// driver não expõe MinMax dele (não expõe nas APIs usadas aqui).
+/// Documentado de propósito: +250 MHz já é overclock forte numa
+/// placa atual; acima disso o caminho é editar a curva VF ponto
+/// a ponto, onde a tabela lida limita cada ponto. O piso -500
+/// cobre underclock/undervolt sem desligar a placa. Pedido fora
+/// da faixa é preso nela e a linha do Aplicar mostra o preso.
+pub const CORE_OFFSET_MIN_MHZ: i32 = -500;
+pub const CORE_OFFSET_MAX_MHZ: i32 = 250;
+/// Piso do fan da GPU (%): manual/curva abaixo disso só com a
+/// marca explícita `fan_abaixo_do_piso` no perfil.
+pub const FAN_PISO_PCT: i32 = 20;
+/// Failsafe duro do fan: nesta temperatura ou acima, 100%.
+pub const FAN_FAILSAFE_TEMP_C: f64 = 95.0;
+/// Acima disto a leitura é emergência (100%), nunca descartada
+/// como "sem leitura" — o failsafe não desliga no extremo.
+pub const TEMP_EMERGENCIA_C: f64 = 120.0;
+/// Teto de plausibilidade da leitura de temperatura: acima
+/// disto é lixo de sensor/driver, tratado como sem leitura
+/// (tick volta ao automático). 121–200 °C é emergência real.
+pub const TEMP_LEITURA_MAX_C: u32 = 200;
+/// Limites duros que cruzam com a faixa lida da placa: faixa
+/// lida fora disto é lixo de layout e o controle desabilita.
+pub const MEM_OFFSET_LIMITES_MHZ: (i32, i32) = (-2000, 4000);
+pub const POWER_LIMIT_LIMITES_PCT: (i32, i32) = (30, 150);
+pub const TEMP_LIMIT_LIMITES_C: (i32, i32) = (50, 100);
+/// Falhas seguidas de escrita no tick do fan antes de desistir
+/// do modo manual/curva e voltar ao automático (com aviso).
+pub const FAN_TICK_MAX_FALHAS: u32 = 5;
 
 pub fn arredondar_passo(mhz: i32) -> i32 {
     ((mhz as f64) / PASSO_MHZ as f64).round() as i32 * PASSO_MHZ
 }
 
+/// Arredonda ao passo sem furar piso nem teto: se o arredondamento
+/// comum passaria do teto, desce um passo; se ficaria abaixo do
+/// piso, sobe um passo. `None` quando nenhum múltiplo do passo
+/// cabe na faixa (aí quem chama recusa, não inventa).
+pub fn arredondar_dentro(valor: i32, piso: i32, teto: i32) -> Option<i32> {
+    if piso > teto {
+        return None;
+    }
+    let preso = valor.clamp(piso, teto);
+    // Múltiplos do passo que cabem na faixa: o de baixo e o de
+    // cima do valor preso; escolhe o mais perto (empate, o de
+    // cima, como o arredondamento comum).
+    let abaixo = (preso / PASSO_MHZ) * PASSO_MHZ;
+    let acima = abaixo + PASSO_MHZ;
+    let candidatos: Vec<i32> = [abaixo, acima]
+        .into_iter()
+        .filter(|c| *c >= piso && *c <= teto)
+        .collect();
+    candidatos
+        .into_iter()
+        .min_by_key(|c| ((c - preso).abs(), -*c))
+}
+
+/// Limites de frequência de um ponto: ±OFFSET_MAX_MHZ da base,
+/// sem passar do máximo da tabela + OFFSET_MAX_MHZ nem descer
+/// abaixo do mínimo da tabela (ou da própria base, o menor).
+fn limites_ponto(ponto: &PontoVf, freq_min: i32, freq_max: i32) -> (i32, i32) {
+    let teto = (ponto.base_mhz + OFFSET_MAX_MHZ).min(freq_max + OFFSET_MAX_MHZ);
+    let piso = (ponto.base_mhz - OFFSET_MAX_MHZ)
+        .max(freq_min.min(ponto.base_mhz))
+        .max(1);
+    (piso, teto.max(piso))
+}
+
+/// Impõe, sobre os alvos finais (ordenada por tensão), nesta
+/// ordem: limites por ponto com arredondamento dentro da faixa,
+/// achatamento de sequências editadas com o mesmo alvo pedido
+/// (o lock continua achatado depois do clamp), monotonicidade
+/// subindo quem segue (sem furar o teto dele) e descendo quem
+/// precede (sem furar o piso dele; se nem assim couber, erro —
+/// recusar é melhor que escrever curva quebrada).
+fn impor_finais(
+    ordenada: &[PontoVf],
+    alvos: &mut [i32],
+    pedidos: &[Option<i32>],
+) -> Result<(), String> {
+    let freq_min = ordenada.iter().map(|p| p.base_mhz).min().unwrap_or(0);
+    let freq_max = ordenada.iter().map(|p| p.base_mhz).max().unwrap_or(0);
+    let limites: Vec<(i32, i32)> = ordenada
+        .iter()
+        .map(|p| limites_ponto(p, freq_min, freq_max))
+        .collect();
+    for (alvo, (piso, teto)) in alvos.iter_mut().zip(&limites) {
+        *alvo = arredondar_dentro(*alvo, *piso, *teto).ok_or_else(|| {
+            "curva VF sem frequência válida dentro dos limites da placa".to_string()
+        })?;
+    }
+    // Lock: sequência de pontos editados com o mesmo alvo pedido
+    // termina achatada no nível alcançável por todos eles.
+    let mut i = 0;
+    while i < alvos.len() {
+        if let Some(pedido) = pedidos[i] {
+            let mut j = i + 1;
+            while j < alvos.len() && pedidos[j] == Some(pedido) {
+                j += 1;
+            }
+            if j - i >= 2 {
+                let piso_run = limites[i..j].iter().map(|(p, _)| *p).max().unwrap_or(1);
+                let teto_run = limites[i..j]
+                    .iter()
+                    .map(|(_, t)| *t)
+                    .min()
+                    .unwrap_or(piso_run);
+                let menor = *alvos[i..j].iter().min().unwrap_or(&pedido);
+                let nivel = arredondar_dentro(menor, piso_run, teto_run).ok_or_else(
+                    || "lock da curva VF não cabe nos limites da placa".to_string(),
+                )?;
+                for alvo in &mut alvos[i..j] {
+                    *alvo = nivel;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // Monotônica subindo: quem segue sobe até o anterior, preso
+    // ao próprio teto (arredondado para dentro).
+    for i in 1..alvos.len() {
+        if alvos[i] < alvos[i - 1] {
+            let (piso, teto) = limites[i];
+            alvos[i] = arredondar_dentro(alvos[i - 1], piso, teto)
+                .ok_or_else(|| "curva VF monotônica não cabe na placa".to_string())?;
+        }
+    }
+    // Monotônica descendo: se o teto de quem segue segurou a
+    // subida, quem precede desce até ele (lock achata junto,
+    // porque a descida propaga pela sequência inteira).
+    for i in (0..alvos.len().saturating_sub(1)).rev() {
+        if alvos[i] > alvos[i + 1] {
+            if alvos[i + 1] < limites[i].0 {
+                return Err(
+                    "curva VF impossível: ponto precisa descer abaixo do piso da placa"
+                        .into(),
+                );
+            }
+            alvos[i] = alvos[i + 1];
+        }
+    }
+    if alvos.windows(2).any(|par| par[1] < par[0]) {
+        return Err("curva VF final não ficou monotônica — escrita recusada".into());
+    }
+    Ok(())
+}
+
 /// Valida e prende os pontos editados contra a curva lida:
-/// índice precisa existir, alvo preso entre o mínimo e o máximo
-/// de frequência que a própria tabela expõe (± OFFSET_MAX_MHZ do
-/// base do ponto), arredondado ao passo de 15 MHz e monotônico
-/// não-decrescente com a tensão (como o Afterburner impõe: ponto
-/// de tensão maior nunca fica abaixo do anterior).
+/// índice precisa existir, alvo preso aos limites do ponto,
+/// arredondado ao passo sem furar o teto e monotônico
+/// não-decrescente com a tensão sobre a curva inteira (ponto
+/// não editado mexido pela regra entra na lista devolvida,
+/// porque aplicar sem ele quebraria a curva). Sequência
+/// editada com o mesmo alvo (lock) sai achatada.
 pub fn validar_curva(
     curva: &[PontoVf],
     editados: &[PontoEditado],
@@ -87,15 +252,8 @@ pub fn validar_curva(
     }
     let mut ordenada: Vec<PontoVf> = curva.to_vec();
     ordenada.sort_by_key(|p| (p.tensao_mv, p.indice));
-    let freq_min = ordenada.iter().map(|p| p.base_mhz).min().unwrap_or(0);
-    let freq_max = ordenada.iter().map(|p| p.base_mhz).max().unwrap_or(0);
-    let mut resultado: Vec<PontoEditado> = Vec::new();
-    // Alvo final de cada ponto (editado ou atual), para impor
-    // monotonicidade sobre a curva inteira, não só nos editados.
-    let mut alvos: Vec<(u16, i32)> = ordenada
-        .iter()
-        .map(|p| (p.indice, p.atual_mhz()))
-        .collect();
+    let mut alvos: Vec<i32> = ordenada.iter().map(|p| p.atual_mhz()).collect();
+    let mut pedidos: Vec<Option<i32>> = vec![None; ordenada.len()];
     for editado in editados {
         let Some(pos) = ordenada.iter().position(|p| p.indice == editado.indice)
         else {
@@ -104,46 +262,86 @@ pub fn validar_curva(
                 editado.indice
             ));
         };
-        let ponto = ordenada[pos];
-        let teto = (ponto.base_mhz + OFFSET_MAX_MHZ).min(freq_max + OFFSET_MAX_MHZ);
-        let piso = (ponto.base_mhz - OFFSET_MAX_MHZ).max(freq_min.min(ponto.base_mhz));
-        let alvo = arredondar_passo(editado.alvo_mhz.clamp(piso.max(1), teto));
-        alvos[pos].1 = alvo;
+        alvos[pos] = editado.alvo_mhz;
+        pedidos[pos] = Some(editado.alvo_mhz);
     }
-    // Monotônica: varre da menor para a maior tensão levantando
-    // quem ficou abaixo do anterior (só nos editados devolvemos;
-    // ponto não editado levantado pela regra entra na lista,
-    // porque aplicar sem ele quebraria a curva).
-    let editados_idx: std::collections::HashSet<u16> =
-        editados.iter().map(|e| e.indice).collect();
-    let mut anterior = i32::MIN;
-    for (pos, (indice, alvo)) in alvos.iter_mut().enumerate() {
-        if *alvo < anterior {
-            *alvo = anterior;
-            if !editados_idx.contains(indice) {
-                resultado.push(PontoEditado {
-                    indice: *indice,
-                    alvo_mhz: *alvo,
-                });
-            }
+    impor_finais(&ordenada, &mut alvos, &pedidos)?;
+    let mut resultado: Vec<PontoEditado> = Vec::new();
+    for (pos, ponto) in ordenada.iter().enumerate() {
+        if pedidos[pos].is_some() || alvos[pos] != ponto.atual_mhz() {
+            resultado.push(PontoEditado {
+                indice: ponto.indice,
+                alvo_mhz: alvos[pos],
+            });
         }
-        anterior = *alvo;
-        let _ = pos;
-    }
-    for editado in editados {
-        let alvo = alvos
-            .iter()
-            .find(|(i, _)| *i == editado.indice)
-            .map(|(_, a)| *a)
-            .unwrap_or(editado.alvo_mhz);
-        resultado.push(PontoEditado {
-            indice: editado.indice,
-            alvo_mhz: alvo,
-        });
     }
     resultado.sort_by_key(|p| p.indice);
     resultado.dedup_by_key(|p| p.indice);
     Ok(resultado)
+}
+
+/// Offsets finais prontos para escrever: curva validada já com
+/// o core offset somado e o clamp aplicado. Monotonicidade e
+/// lock valem sobre estes valores, não sobre o alvo
+/// intermediário — somar o core depois da validação desfazia
+/// o lock quando o clamp cortava pontos em alturas diferentes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffsetsFinais {
+    /// (índice, offset MHz) de todos os pontos, ordem da tabela.
+    pub offsets: Vec<(u16, i32)>,
+    /// (índice, frequência final MHz) correspondente.
+    pub finais: Vec<(u16, i32)>,
+    /// Core offset depois do teto conservador.
+    pub core_aplicado_mhz: i32,
+}
+
+pub fn offsets_finais(
+    curva: &[PontoVf],
+    editados_validados: &[PontoEditado],
+    core_offset_mhz: i32,
+) -> Result<OffsetsFinais, String> {
+    if curva.is_empty() {
+        return Err("curva da placa vazia — nada para escrever".into());
+    }
+    let core = core_offset_mhz.clamp(CORE_OFFSET_MIN_MHZ, CORE_OFFSET_MAX_MHZ);
+    let mut ordenada: Vec<PontoVf> = curva.to_vec();
+    ordenada.sort_by_key(|p| (p.tensao_mv, p.indice));
+    let mut alvos: Vec<i32> = Vec::with_capacity(ordenada.len());
+    let mut pedidos: Vec<Option<i32>> = Vec::with_capacity(ordenada.len());
+    for ponto in &ordenada {
+        match editados_validados
+            .iter()
+            .find(|e| e.indice == ponto.indice)
+        {
+            Some(e) => {
+                alvos.push(e.alvo_mhz.saturating_add(core));
+                pedidos.push(Some(e.alvo_mhz));
+            }
+            None => {
+                alvos.push(ponto.base_mhz.saturating_add(core));
+                pedidos.push(None);
+            }
+        }
+    }
+    impor_finais(&ordenada, &mut alvos, &pedidos)?;
+    let mut offsets = Vec::with_capacity(ordenada.len());
+    let mut finais = Vec::with_capacity(ordenada.len());
+    for (ponto, alvo) in ordenada.iter().zip(&alvos) {
+        let offset = alvo - ponto.base_mhz;
+        if offset.abs() > OFFSET_MAX_MHZ {
+            return Err(format!(
+                "offset final do ponto {} fora do teto ({offset:+} MHz) — escrita recusada",
+                ponto.indice
+            ));
+        }
+        offsets.push((ponto.indice, offset));
+        finais.push((ponto.indice, *alvo));
+    }
+    Ok(OffsetsFinais {
+        offsets,
+        finais,
+        core_aplicado_mhz: core,
+    })
 }
 
 /// "Travar ponto" (lock tipo Afterburner): achata a curva a
@@ -190,8 +388,10 @@ pub fn curva_fan_padrao() -> Vec<PontoFan> {
 
 /// Valida a curva de fan: 2..10 pontos, temperatura crescente
 /// entre 20 e 100 °C, percentual monotônico não-decrescente
-/// preso à faixa que a placa expõe (min/max lidos; sem leitura,
-/// 0..100). Failsafe: a 95 °C ou mais é sempre 100%.
+/// preso à faixa que a placa expõe (min/max lidos dos fans,
+/// já cruzados com o piso). Faixa inválida (min > max) recusa:
+/// faixa desconhecida desabilita, não vira 0..100 inventado.
+/// Failsafe: a 95 °C ou mais é sempre 100% (no tick).
 pub fn validar_curva_fan(
     pontos: &[PontoFan],
     pct_min: i32,
@@ -200,12 +400,16 @@ pub fn validar_curva_fan(
     if pontos.len() < 2 || pontos.len() > 10 {
         return Err("curva de fan precisa de 2 a 10 pontos".into());
     }
-    let (min, max) = (pct_min.clamp(0, 100), pct_max.clamp(0, 100));
+    if pct_min > pct_max || pct_min < 0 || pct_max > 100 {
+        return Err(format!(
+            "faixa de fan da placa inválida ({pct_min}–{pct_max}%) — curva recusada"
+        ));
+    }
     let mut ordenados: Vec<PontoFan> = pontos
         .iter()
         .map(|p| PontoFan {
             temp_c: p.temp_c.clamp(20, 100),
-            pct: p.pct.clamp(min, max.max(min)),
+            pct: p.pct.clamp(pct_min, pct_max),
         })
         .collect();
     ordenados.sort_by_key(|p| p.temp_c);
@@ -225,9 +429,10 @@ pub fn validar_curva_fan(
 
 /// Percentual da curva de fan para uma temperatura (interpolação
 /// linear entre pontos; fora da faixa, o extremo). Failsafe
-/// duro: 95 °C ou mais → 100%, independente da curva.
+/// duro: 95 °C ou mais → 100%, independente da curva — o que
+/// cobre também a emergência acima de 120 °C.
 pub fn pct_fan_para_temp(curva: &[PontoFan], temp_c: f64) -> i32 {
-    if temp_c >= 95.0 {
+    if !temp_c.is_finite() || temp_c >= FAN_FAILSAFE_TEMP_C {
         return 100;
     }
     if curva.is_empty() {
@@ -248,14 +453,230 @@ pub fn pct_fan_para_temp(curva: &[PontoFan], temp_c: f64) -> i32 {
     ordenados[ordenados.len() - 1].pct
 }
 
-/// Prende um valor de slider à faixa lida da placa. Sem faixa
-/// lida (None), o slider fica desabilitado na página — aqui,
-/// devolve o valor como veio só para a lógica pura não inventar.
-pub fn prender_faixa(valor: i32, faixa: Option<(i32, i32)>) -> i32 {
-    match faixa {
-        Some((min, max)) if min <= max => valor.clamp(min, max),
-        _ => valor,
+/// Leitura bruta de temperatura do driver → temperatura
+/// utilizável. Acima de 120 °C continua sendo leitura
+/// (emergência, fan 100%); só lixo acima do teto de
+/// plausibilidade vira `None` (sem leitura → automático).
+pub fn temp_de_leitura(bruta_c: u32) -> Option<f64> {
+    if bruta_c <= TEMP_LEITURA_MAX_C {
+        Some(bruta_c as f64)
+    } else {
+        None
     }
+}
+
+/// Modo do fan da GPU mantido entre ticks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModoFan {
+    /// Automático da placa; tick não escreve nada.
+    Automatico,
+    /// Curva ativa com o piso efetivo já cruzado com a placa.
+    Curva { curva: Vec<PontoFan>, piso_pct: i32 },
+    /// Manual fixo com o piso efetivo já cruzado com a placa.
+    Manual { pct: i32, piso_pct: i32 },
+    /// Precisa voltar ao automático (sem leitura ou falhas
+    /// persistentes) e a escrita ainda não confirmou: o tick
+    /// continua tentando com backoff, nunca desiste calado.
+    AutomaticoPendente,
+}
+
+/// O que o tick do fan deve fazer neste ciclo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlvoFan {
+    Nada,
+    Automatico,
+    Pct(i32),
+}
+
+/// Decisão pura do tick (1 s): sem leitura de temperatura,
+/// curva/manual voltam ao automático (nunca mantêm o último %
+/// baixo sem failsafe); a 95 °C ou mais — emergência acima de
+/// 120 °C incluída — 100% nos dois modos.
+pub fn alvo_fan_tick(modo: &ModoFan, temp_c: Option<f64>) -> AlvoFan {
+    let temp = temp_c.filter(|t| t.is_finite());
+    match modo {
+        ModoFan::Automatico => AlvoFan::Nada,
+        ModoFan::AutomaticoPendente => AlvoFan::Automatico,
+        ModoFan::Curva { curva, piso_pct } => match temp {
+            None => AlvoFan::Automatico,
+            Some(t) if t >= FAN_FAILSAFE_TEMP_C => AlvoFan::Pct(100),
+            Some(t) => AlvoFan::Pct(pct_fan_para_temp(curva, t).max(*piso_pct)),
+        },
+        ModoFan::Manual { pct, piso_pct } => match temp {
+            None => AlvoFan::Automatico,
+            Some(t) if t >= FAN_FAILSAFE_TEMP_C => AlvoFan::Pct(100),
+            Some(_) => AlvoFan::Pct((*pct).max(*piso_pct)),
+        },
+    }
+}
+
+/// Espera (em ticks de 1 s) antes de repetir uma escrita de fan
+/// que falhou: backoff curto 1, 2, 4, 8, 8…
+pub fn backoff_tick(falhas_seguidas: u32) -> u64 {
+    let expoente = falhas_seguidas.saturating_sub(1).min(3);
+    1u64 << expoente
+}
+
+/// Prende um valor de slider à faixa lida da placa. Sem faixa
+/// lida (ou faixa inválida) devolve `None`: controle
+/// desabilitado, escrita recusada — nunca o valor como veio.
+pub fn prender_faixa(valor: i32, faixa: Option<(i32, i32)>) -> Option<i32> {
+    match faixa {
+        Some((min, max)) if min <= max => Some(valor.clamp(min, max)),
+        _ => None,
+    }
+}
+
+/// Faixa efetiva = faixa lida da placa cruzada com os limites
+/// duros. `None` se a placa não expôs faixa, se ela é inválida
+/// ou se o cruzamento fica vazio (lixo de layout).
+pub fn faixa_efetiva(
+    lida: Option<(i32, i32)>,
+    limites_duros: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (min, max) = lida?;
+    if min > max {
+        return None;
+    }
+    let efetiva = (min.max(limites_duros.0), max.min(limites_duros.1));
+    if efetiva.0 <= efetiva.1 {
+        Some(efetiva)
+    } else {
+        None
+    }
+}
+
+/// Faixa agregada dos fans: todos precisam expor min/max
+/// plausíveis; o agregado é o que todos alcançam (maior min,
+/// menor max). Um fan sem faixa desabilita manual/curva.
+pub fn faixa_fan_agregada(fans: &[FanGpu]) -> Option<(i32, i32)> {
+    if fans.is_empty() {
+        return None;
+    }
+    let mut min_agregado = 0i32;
+    let mut max_agregado = 100i32;
+    for fan in fans {
+        let (min, max) = (fan.min_pct?, fan.max_pct?);
+        if min > max || max > 100 {
+            return None;
+        }
+        min_agregado = min_agregado.max(min as i32);
+        max_agregado = max_agregado.min(max as i32);
+    }
+    if min_agregado <= max_agregado {
+        Some((min_agregado, max_agregado))
+    } else {
+        None
+    }
+}
+
+/// Piso efetivo do fan: o maior entre o min da placa e o piso
+/// de 20% (este último só cai com a marca explícita).
+pub fn piso_fan_efetivo(faixa_agregada: (i32, i32), abaixo_do_piso: bool) -> i32 {
+    let piso = if abaixo_do_piso { 0 } else { FAN_PISO_PCT };
+    faixa_agregada.0.max(piso)
+}
+
+/// Casa NVAPI e NVML na mesma GPU por PCI (bus, device/slot):
+/// a primeira GPU da NVAPI precisa ter exatamente um par na
+/// NVML, com o PCI único dos dois lados. Sem par ou com
+/// ambiguidade devolve `None` e a escrita desabilita em vez de
+/// misturar placas (curva numa, temperatura do failsafe noutra)
+/// ou de trocar silenciosamente a GPU alvo.
+pub fn casar_gpu(
+    nvapi_pci: &[(u32, u32)],
+    nvml_pci: &[(u32, u32)],
+) -> Option<(usize, usize)> {
+    let alvo = nvapi_pci.first()?;
+    if nvapi_pci.iter().filter(|p| *p == alvo).count() != 1 {
+        return None;
+    }
+    let pares: Vec<usize> = nvml_pci
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| *p == alvo)
+        .map(|(j, _)| j)
+        .collect();
+    if pares.len() == 1 {
+        Some((0, pares[0]))
+    } else {
+        None
+    }
+}
+
+/// Sanidade dos pontos VF lidos do layout NVAPI não documentado,
+/// antes de qualquer escrita baseada neles: quantidade, tensão,
+/// base, offset e máscara plausíveis e tensão não-decrescente
+/// com o índice. Fora disso é layout mudado/lixo: recusa.
+pub fn sanidade_pontos_vf(pontos: &[PontoVf], bits_mascara: u32) -> Result<(), String> {
+    if pontos.len() < 4 {
+        return Err(format!(
+            "layout NVAPI suspeito: só {} ponto(s) VF editáveis — escrita recusada",
+            pontos.len()
+        ));
+    }
+    if bits_mascara < pontos.len() as u32 || bits_mascara > 255 {
+        return Err(format!(
+            "layout NVAPI suspeito: máscara com {bits_mascara} bits para {} pontos — escrita recusada",
+            pontos.len()
+        ));
+    }
+    let mut por_indice: Vec<PontoVf> = pontos.to_vec();
+    por_indice.sort_by_key(|p| p.indice);
+    if por_indice.windows(2).any(|par| par[0].indice == par[1].indice) {
+        return Err("layout NVAPI suspeito: índice VF repetido — escrita recusada".into());
+    }
+    for ponto in &por_indice {
+        if ponto.indice >= 255
+            || !(300..=1500).contains(&ponto.tensao_mv)
+            || !(100..=6000).contains(&ponto.base_mhz)
+            || ponto.offset_mhz.abs() > 2 * OFFSET_MAX_MHZ
+        {
+            return Err(format!(
+                "layout NVAPI suspeito: ponto {} tensão {} mV base {} MHz offset {:+} MHz — escrita recusada",
+                ponto.indice, ponto.tensao_mv, ponto.base_mhz, ponto.offset_mhz
+            ));
+        }
+    }
+    if por_indice
+        .windows(2)
+        .any(|par| par[1].tensao_mv < par[0].tensao_mv)
+    {
+        return Err(
+            "layout NVAPI suspeito: tensão VF decrescente com o índice — escrita recusada"
+                .into(),
+        );
+    }
+    let tensao_min = por_indice.iter().map(|p| p.tensao_mv).min().unwrap_or(0);
+    let tensao_max = por_indice.iter().map(|p| p.tensao_mv).max().unwrap_or(0);
+    let base_min = por_indice.iter().map(|p| p.base_mhz).min().unwrap_or(0);
+    let base_max = por_indice.iter().map(|p| p.base_mhz).max().unwrap_or(0);
+    if tensao_max - tensao_min < 50 || base_max <= base_min {
+        return Err(
+            "layout NVAPI suspeito: curva VF sem amplitude plausível — escrita recusada"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Caminho de DLL do driver só dentro do diretório de sistema
+/// (de `GetSystemDirectoryW`): nome precisa ser nome puro de
+/// DLL, sem separador nem `:` — nada de nome solto no PATH nem
+/// caminho vindo de variável de ambiente.
+pub fn caminho_dll_system32(diretorio_sistema: &str, nome: &str) -> Option<String> {
+    if diretorio_sistema.is_empty()
+        || nome.is_empty()
+        || nome.contains(['\\', '/', ':'])
+        || !nome.to_ascii_lowercase().ends_with(".dll")
+    {
+        return None;
+    }
+    Some(format!(
+        "{}\\{}",
+        diretorio_sistema.trim_end_matches('\\'),
+        nome
+    ))
 }
 
 /// Perfil de tuning completo (1–5, nomeável). Guardar não é
@@ -264,7 +685,8 @@ pub fn prender_faixa(valor: i32, faixa: Option<(i32, i32)>) -> i32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PerfilTuning {
     pub nome: String,
-    /// Offset uniforme do núcleo (MHz), somado à curva.
+    /// Offset uniforme do núcleo (MHz), somado à curva. Ao
+    /// aplicar, preso ao teto conservador documentado.
     #[serde(default)]
     pub core_offset_mhz: i32,
     /// Offset de memória (MHz, como o driver reporta).
@@ -279,6 +701,11 @@ pub struct PerfilTuning {
     /// Fan manual fixo (%); None = automático/curva.
     #[serde(default)]
     pub fan_manual_pct: Option<i32>,
+    /// Marca explícita: permite fan (manual/curva) abaixo do
+    /// piso de 20%. Sem ela, o piso vale na validação e na
+    /// escrita, mesmo que o perfil guardado peça menos.
+    #[serde(default)]
+    pub fan_abaixo_do_piso: bool,
     /// Curva de fan ativa (temp × %); vazia = sem curva.
     #[serde(default)]
     pub curva_fan: Vec<PontoFan>,
@@ -296,6 +723,7 @@ impl Default for PerfilTuning {
             power_limit_pct: None,
             temp_limit_c: None,
             fan_manual_pct: None,
+            fan_abaixo_do_piso: false,
             curva_fan: Vec::new(),
             curva_vf: Vec::new(),
         }
@@ -304,6 +732,8 @@ impl Default for PerfilTuning {
 
 impl PerfilTuning {
     /// Perfil "padrão da placa": tudo zero/automático (Reset).
+    /// O temp limit não entra aqui: o Reset restaura o original
+    /// guardado ao primeiro aplicar, não um número inventado.
     pub fn padrao(nome: &str) -> Self {
         PerfilTuning {
             nome: nome.to_string(),
@@ -324,18 +754,32 @@ impl PerfilTuning {
             .to_string();
         self.core_offset_mhz = self.core_offset_mhz.clamp(-OFFSET_MAX_MHZ, OFFSET_MAX_MHZ);
         if let Some(v) = self.mem_offset_mhz {
-            self.mem_offset_mhz = Some(v.clamp(-2000, 4000));
+            self.mem_offset_mhz =
+                Some(v.clamp(MEM_OFFSET_LIMITES_MHZ.0, MEM_OFFSET_LIMITES_MHZ.1));
         }
         if let Some(v) = self.power_limit_pct {
-            self.power_limit_pct = Some(v.clamp(30, 150));
+            self.power_limit_pct =
+                Some(v.clamp(POWER_LIMIT_LIMITES_PCT.0, POWER_LIMIT_LIMITES_PCT.1));
         }
         if let Some(v) = self.temp_limit_c {
-            self.temp_limit_c = Some(v.clamp(50, 100));
+            self.temp_limit_c =
+                Some(v.clamp(TEMP_LIMIT_LIMITES_C.0, TEMP_LIMIT_LIMITES_C.1));
         }
         if let Some(v) = self.fan_manual_pct {
-            self.fan_manual_pct = Some(v.clamp(0, 100));
+            let piso = if self.fan_abaixo_do_piso {
+                0
+            } else {
+                FAN_PISO_PCT
+            };
+            self.fan_manual_pct = Some(v.clamp(piso, 100));
         }
-        self.curva_fan = validar_curva_fan(&self.curva_fan, 0, 100).unwrap_or_default();
+        let piso_curva = if self.fan_abaixo_do_piso {
+            0
+        } else {
+            FAN_PISO_PCT
+        };
+        self.curva_fan =
+            validar_curva_fan(&self.curva_fan, piso_curva, 100).unwrap_or_default();
         self.curva_vf.retain(|p| p.indice < 255 && p.alvo_mhz > 0 && p.alvo_mhz < 6000);
         self.curva_vf.sort_by_key(|p| p.indice);
         self.curva_vf.dedup_by_key(|p| p.indice);
@@ -392,8 +836,29 @@ impl TuningConfig {
     }
 }
 
+/// Capacidade de escrita por controle, para a página habilitar
+/// só o que pode escrever de verdade (faixa lida, subsistema
+/// presente, GPU casada). `false` = desabilitado fail-closed;
+/// o motivo vai em `EstadoTuning.avisos`.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct CapacidadeEscrita {
+    pub curva_vf: bool,
+    pub core_offset: bool,
+    pub memoria: bool,
+    pub power_limit: bool,
+    pub temp_limit: bool,
+    /// Fan manual fixo (exige faixa dos fans + temperatura
+    /// legível para o failsafe).
+    pub fan_manual: bool,
+    /// Curva de fan (idem, enforçada no tick).
+    pub curva_fan: bool,
+    /// Voltar o fan ao automático (só exige NVAPI presente).
+    pub fan_automatico: bool,
+}
+
 /// Faixas e valores atuais lidos da placa (o que a página usa
-/// para habilitar/prender cada slider). None = driver não expôs.
+/// para habilitar/prender cada slider). None = driver não expôs
+/// e o controle correspondente fica desabilitado.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EstadoTuning {
     pub disponivel: bool,
@@ -405,6 +870,9 @@ pub struct EstadoTuning {
     pub curva: Vec<PontoVf>,
     /// Tensão atual da GPU (mV), quando o driver expõe.
     pub tensao_mv: Option<u32>,
+    /// Faixa do core offset que o Aplicar aceita (teto
+    /// conservador documentado; o driver não expõe MinMax).
+    pub core_offset_faixa: Option<(i32, i32)>,
     pub mem_offset_mhz: Option<i32>,
     pub mem_offset_faixa: Option<(i32, i32)>,
     pub power_limit_pct: Option<i32>,
@@ -412,9 +880,15 @@ pub struct EstadoTuning {
     pub power_padrao_w: Option<f64>,
     pub temp_limit_c: Option<i32>,
     pub temp_limit_faixa: Option<(i32, i32)>,
-    /// Fans da GPU: (id, rpm, nível %, min %, max %, manual?).
+    /// Fans da GPU com nível atual, nível pedido no controle,
+    /// min/max e modo.
     pub fans: Vec<FanGpu>,
-    /// Erros de leitura por função (honesto, sem travar a página).
+    /// Faixa agregada dos fans (o que todos alcançam).
+    pub fan_faixa_pct: Option<(i32, i32)>,
+    /// Capacidade de escrita por controle (fail-closed).
+    pub escrita: CapacidadeEscrita,
+    /// Erros de leitura/capacidade por função (honesto, sem
+    /// travar a página), incluindo aviso do tick do fan.
     pub avisos: Vec<String>,
 }
 
@@ -422,17 +896,32 @@ pub struct EstadoTuning {
 pub struct FanGpu {
     pub id: u32,
     pub rpm: Option<u32>,
+    /// Nível atual medido (%).
     pub nivel_pct: Option<u32>,
+    /// Nível pedido no controle do driver (%), relido — é ele
+    /// que a leitura de volta confere, não a rotação instantânea.
+    pub nivel_controle_pct: Option<u32>,
     pub min_pct: Option<u32>,
     pub max_pct: Option<u32>,
     pub manual: bool,
 }
 
 /// Resultado de um Aplicar/Reset: linha por função, pedido vs
-/// aceito (leitura de volta), erro visível quando o driver recusa.
+/// aceito (leitura de volta), erro visível quando o driver
+/// recusa, quando a faixa é desconhecida ou quando o
+/// subsistema está ausente.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResultadoAplicar {
     pub linhas: Vec<LinhaResultado>,
+    /// Todas as linhas sem erro (leitura de volta conferida).
+    pub tudo_ok: bool,
+}
+
+impl ResultadoAplicar {
+    pub fn novo(linhas: Vec<LinhaResultado>) -> Self {
+        let tudo_ok = linhas.iter().all(|l| l.erro.is_none());
+        ResultadoAplicar { linhas, tudo_ok }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -463,7 +952,7 @@ impl LinhaResultado {
 }
 
 // ---------------------------------------------------------------------
-// Windows: NVAPI + NVML dinâmicos da System32
+// Windows: NVAPI + NVML dinâmicos, só da System32
 // ---------------------------------------------------------------------
 
 #[cfg(not(windows))]
@@ -482,13 +971,11 @@ impl GerenciadorTuning {
         }
     }
     pub fn aplicar(&self, _perfil: &PerfilTuning) -> ResultadoAplicar {
-        ResultadoAplicar {
-            linhas: vec![LinhaResultado::erro(
-                "Tuning",
-                "aplicar".into(),
-                "sem GPU NVIDIA neste sistema".into(),
-            )],
-        }
+        ResultadoAplicar::novo(vec![LinhaResultado::erro(
+            "Tuning",
+            "aplicar".into(),
+            "sem GPU NVIDIA neste sistema".into(),
+        )])
     }
     pub fn reset(&self) -> ResultadoAplicar {
         self.aplicar(&PerfilTuning::padrao("padrão"))
@@ -507,9 +994,15 @@ mod win {
     use std::sync::Mutex;
 
     type Handle = *mut c_void;
+    /// LOAD_LIBRARY_SEARCH_SYSTEM32: dependências da DLL também
+    /// só procuram na System32 — DLL plantada ao lado do
+    /// executável portátil nunca é carregada.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(nome: *const u16) -> Handle;
+        fn LoadLibraryExW(nome: *const u16, arquivo: Handle, flags: u32) -> Handle;
+        fn GetSystemDirectoryW(buffer: *mut u16, tamanho: u32) -> u32;
         fn GetProcAddress(modulo: Handle, nome: *const u8) -> *mut c_void;
         fn FreeLibrary(modulo: Handle) -> i32;
         fn GetLastError() -> u32;
@@ -527,22 +1020,39 @@ mod win {
             Some(unsafe { std::mem::transmute_copy(&ponteiro) })
         }
     }
-    fn carregar(candidatos: &[String]) -> Option<Handle> {
-        for candidato in candidatos {
-            let modulo = unsafe { LoadLibraryW(largo(candidato).as_ptr()) };
-            if !modulo.is_null() {
-                return Some(modulo);
-            }
+
+    /// Carrega DLL do driver somente da System32: caminho
+    /// absoluto via `GetSystemDirectoryW` (nada de `%SystemRoot%`
+    /// de ambiente, nome puro ou pasta do NVSMI) e
+    /// `LoadLibraryExW` com `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+    /// Sem diretório de sistema, recusa — sem fallback.
+    fn carregar_system32(nome: &str) -> Result<Handle, String> {
+        let mut buffer = [0u16; 512];
+        let tamanho = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), 512) };
+        if tamanho == 0 || tamanho as usize >= buffer.len() {
+            return Err(format!(
+                "não achei o diretório de sistema para carregar {nome} (código {})",
+                unsafe { GetLastError() }
+            ));
         }
-        None
-    }
-    fn candidatos_dll(nome: &str) -> Vec<String> {
-        let mut lista = Vec::new();
-        if let Ok(raiz) = std::env::var("SystemRoot") {
-            lista.push(format!(r"{raiz}\System32\{nome}"));
+        let diretorio = String::from_utf16_lossy(&buffer[..tamanho as usize]);
+        let caminho = caminho_dll_system32(&diretorio, nome)
+            .ok_or_else(|| format!("nome de DLL inválido: {nome}"))?;
+        let modulo = unsafe {
+            LoadLibraryExW(
+                largo(&caminho).as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if modulo.is_null() {
+            Err(format!(
+                "{nome} não encontrada na System32 (código {})",
+                unsafe { GetLastError() }
+            ))
+        } else {
+            Ok(modulo)
         }
-        lista.push(nome.to_string());
-        lista
     }
 
     // ---------------- NVAPI ----------------
@@ -552,6 +1062,8 @@ mod win {
     const ID_ENUM_GPUS: u32 = 0xE5AC_921F;
     const ID_GET_FULL_NAME: u32 = 0xCEEE_8E9F;
     const ID_GET_ERROR_MESSAGE: u32 = 0x6C2D_048C;
+    const ID_GET_BUS_ID: u32 = 0x1BE0_B8E5;
+    const ID_GET_BUS_SLOT_ID: u32 = 0x2A0A_350F;
     const ID_VF_GET_INFO: u32 = 0x507B_4B59;
     const ID_VF_GET_STATUS: u32 = 0x2153_7AD4;
     const ID_VF_GET_CONTROL: u32 = 0x23F1_B133;
@@ -568,20 +1080,25 @@ mod win {
     struct Nvapi {
         modulo: Handle,
         query: FnQuery,
+        gpus: Vec<usize>,
         gpu: usize,
         nome: Option<String>,
+        /// PCI (bus, slot) de cada GPU enumerada, quando o
+        /// driver expõe; `None` = casamento impossível.
+        pci: Vec<Option<(u32, u32)>>,
     }
 
     impl Nvapi {
         fn abrir() -> Result<Nvapi, String> {
-            let modulo = carregar(&candidatos_dll("nvapi64.dll")).ok_or_else(|| {
-                format!(
-                    "sem GPU NVIDIA — nvapi64.dll não encontrada (código {})",
-                    unsafe { GetLastError() }
-                )
-            })?;
-            let query: FnQuery = simbolo(modulo, "nvapi_QueryInterface")
-                .ok_or("nvapi64.dll sem nvapi_QueryInterface")?;
+            let modulo = carregar_system32("nvapi64.dll")
+                .map_err(|e| format!("sem GPU NVIDIA — {e}"))?;
+            let query: FnQuery = match simbolo(modulo, "nvapi_QueryInterface") {
+                Some(q) => q,
+                None => {
+                    unsafe { FreeLibrary(modulo) };
+                    return Err("nvapi64.dll sem nvapi_QueryInterface".into());
+                }
+            };
             let inicializar = unsafe { query(ID_INITIALIZE) };
             if inicializar.is_null() {
                 unsafe { FreeLibrary(modulo) };
@@ -600,23 +1117,76 @@ mod win {
             }
             let enumerar: unsafe extern "system" fn(*mut usize, *mut i32) -> i32 =
                 unsafe { std::mem::transmute_copy(&enumerar) };
-            let mut gpus = [0usize; 64];
+            let mut gpus_brutas = [0usize; 64];
             let mut quantidade: i32 = 0;
-            let codigo = unsafe { enumerar(gpus.as_mut_ptr(), &mut quantidade) };
-            if codigo != 0 || quantidade <= 0 || gpus[0] == 0 {
+            let codigo = unsafe { enumerar(gpus_brutas.as_mut_ptr(), &mut quantidade) };
+            if codigo != 0 || quantidade <= 0 || quantidade > 64 {
                 unsafe { FreeLibrary(modulo) };
                 return Err("NVAPI não achou GPU NVIDIA".into());
             }
-            let gpu = gpus[0];
-            let nome = {
-                let f = unsafe { query(ID_GET_FULL_NAME) };
+            let gpus: Vec<usize> = gpus_brutas[..quantidade as usize]
+                .iter()
+                .copied()
+                .filter(|g| *g != 0)
+                .collect();
+            if gpus.is_empty() {
+                unsafe { FreeLibrary(modulo) };
+                return Err("NVAPI não achou GPU NVIDIA".into());
+            }
+            let mut nvapi = Nvapi {
+                modulo,
+                query,
+                gpu: gpus[0],
+                gpus,
+                nome: None,
+                pci: Vec::new(),
+            };
+            nvapi.pci = nvapi
+                .gpus
+                .iter()
+                .map(|gpu| nvapi.pci_da_gpu(*gpu))
+                .collect();
+            nvapi.escolher(0);
+            Ok(nvapi)
+        }
+
+        fn pci_da_gpu(&self, gpu: usize) -> Option<(u32, u32)> {
+            let ler = |id: u32| -> Option<u32> {
+                let ponteiro = unsafe { (self.query)(id) };
+                if ponteiro.is_null() {
+                    return None;
+                }
+                let f: unsafe extern "system" fn(usize, *mut u32) -> i32 =
+                    unsafe { std::mem::transmute_copy(&ponteiro) };
+                let mut valor: u32 = 0;
+                if unsafe { f(gpu, &mut valor) } == 0 {
+                    Some(valor)
+                } else {
+                    None
+                }
+            };
+            let bus = ler(ID_GET_BUS_ID)?;
+            let slot = ler(ID_GET_BUS_SLOT_ID)?;
+            if bus <= 255 && slot <= 31 {
+                Some((bus, slot))
+            } else {
+                None
+            }
+        }
+
+        fn escolher(&mut self, indice: usize) {
+            if let Some(gpu) = self.gpus.get(indice) {
+                self.gpu = *gpu;
+            }
+            self.nome = {
+                let f = unsafe { (self.query)(ID_GET_FULL_NAME) };
                 if f.is_null() {
                     None
                 } else {
                     let f: unsafe extern "system" fn(usize, *mut u8) -> i32 =
                         unsafe { std::mem::transmute_copy(&f) };
                     let mut buffer = [0u8; 64];
-                    if unsafe { f(gpu, buffer.as_mut_ptr()) } == 0 {
+                    if unsafe { f(self.gpu, buffer.as_mut_ptr()) } == 0 {
                         let fim = buffer.iter().position(|b| *b == 0).unwrap_or(64);
                         let texto =
                             String::from_utf8_lossy(&buffer[..fim]).trim().to_string();
@@ -626,7 +1196,6 @@ mod win {
                     }
                 }
             };
-            Ok(Nvapi { modulo, query, gpu, nome })
         }
 
         fn funcao(&self, id: u32) -> Option<FnGpuStruct> {
@@ -716,6 +1285,12 @@ mod win {
         for (i, item) in mascara.iter_mut().enumerate() {
             *item = ler_u32(&info, 4 + i * 4);
         }
+        let bits_mascara: u32 = mascara.iter().map(|m| m.count_ones()).sum();
+        if bits_mascara == 0 || bits_mascara > 255 {
+            return Err(format!(
+                "layout NVAPI suspeito: máscara VF com {bits_mascara} bits — escrita recusada"
+            ));
+        }
         let mut status = vec![0u8; VF_STATUS_TAM];
         gravar_u32(&mut status, 0, versao(3, VF_STATUS_TAM));
         for (i, item) in mascara.iter().enumerate() {
@@ -738,12 +1313,23 @@ mod win {
             let info_item = 68 + i * 24;
             let tipo = ler_u32(&info, info_item);
             let voltage_based = info[info_item + 4];
+            if tipo > 16 || voltage_based > 1 {
+                return Err(format!(
+                    "layout NVAPI suspeito: ponto VF {i} tipo {tipo} voltage_based {voltage_based} — escrita recusada"
+                ));
+            }
             // Só pontos do núcleo editáveis; os demais domínios
             // (memória etc.) nunca são escritos.
             if tipo != 0 || voltage_based != 1 {
                 continue;
             }
             let item = 104 + i * 348;
+            let tipo_status = ler_u32(&status, item);
+            if tipo_status != 0 {
+                return Err(format!(
+                    "layout NVAPI suspeito: ponto VF {i} tipo no status {tipo_status} — escrita recusada"
+                ));
+            }
             let nominal_khz = ler_u32(&status, item + 4);
             let tensao_uv = ler_u32(&status, item + 8);
             let base_khz = if base_suportada {
@@ -751,9 +1337,21 @@ mod win {
             } else {
                 nominal_khz
             };
+            let tuple_tensao_uv = ler_u32(&status, item + 16);
             let offset_khz = ler_i32(&control, 68 + i * 36 + 20);
-            if tensao_uv == 0 || nominal_khz == 0 {
-                continue;
+            // Ponto do núcleo com valor implausível é layout
+            // mudado/lixo: recusa em vez de pular calado e
+            // escrever com base no resto.
+            if !(300_000..=1_500_000).contains(&tensao_uv)
+                || !(100_000..=6_000_000).contains(&nominal_khz)
+                || !(100_000..=6_000_000).contains(&base_khz)
+                || offset_khz.abs() > 2_000_000
+                || (tuple_tensao_uv != 0
+                    && !(300_000..=1_500_000).contains(&tuple_tensao_uv))
+            {
+                return Err(format!(
+                    "layout NVAPI suspeito: ponto VF {i} tensão {tensao_uv} µV nominal {nominal_khz} kHz base {base_khz} kHz offset {offset_khz} kHz — escrita recusada"
+                ));
             }
             pontos.push(PontoVf {
                 indice: i as u16,
@@ -763,30 +1361,55 @@ mod win {
             });
         }
         pontos.sort_by_key(|p| (p.tensao_mv, p.indice));
-        if pontos.is_empty() {
-            return Err("driver não expôs pontos editáveis da curva VF".into());
-        }
+        sanidade_pontos_vf(&pontos, bits_mascara)?;
         Ok(CurvaBruta { mascara, pontos })
     }
 
     /// Escreve offsets (MHz) por índice, read-modify-write da
     /// tabela inteira preservando type/rsvd, e lê de volta.
-    /// Devolve os offsets aceitos por índice.
+    /// Antes de escrever relê a curva e confere máscara e
+    /// sanidade: layout mudado entre leitura e escrita recusa.
+    /// Leitura de volta incompleta (incl. 0 pontos) ou divergente
+    /// além do passo é erro, nunca "ok".
     fn escrever_offsets(
         nvapi: &Nvapi,
-        mascara: [u32; 8],
+        mascara_esperada: [u32; 8],
         offsets: &[(u16, i32)],
     ) -> Result<Vec<(u16, i32)>, String> {
+        if offsets.is_empty() {
+            return Err("nenhum offset para escrever".into());
+        }
+        let curva_antes = ler_curva(nvapi)?;
+        if curva_antes.mascara != mascara_esperada {
+            return Err(
+                "layout NVAPI mudou entre leitura e escrita (máscara VF diferente) — escrita recusada"
+                    .into(),
+            );
+        }
+        for (indice, _) in offsets {
+            if !curva_antes.pontos.iter().any(|p| p.indice == *indice) {
+                return Err(format!(
+                    "ponto VF {indice} sumiu da curva relida — escrita recusada"
+                ));
+            }
+        }
         let mut control = vec![0u8; VF_CONTROL_TAM];
         gravar_u32(&mut control, 0, versao(1, VF_CONTROL_TAM));
-        for (i, item) in mascara.iter().enumerate() {
+        for (i, item) in mascara_esperada.iter().enumerate() {
             gravar_u32(&mut control, 4 + i * 4, *item);
         }
         nvapi.chamar(ID_VF_GET_CONTROL, &mut control)?;
         for (indice, offset_mhz) in offsets {
             let i = *indice as usize;
             if i >= VF_PONTOS {
-                continue;
+                return Err(format!("índice VF {indice} fora da tabela"));
+            }
+            let tipo = ler_u32(&control, 68 + i * 36);
+            let offset_atual_khz = ler_i32(&control, 68 + i * 36 + 20);
+            if tipo != 0 || offset_atual_khz.abs() > 2_000_000 {
+                return Err(format!(
+                    "layout NVAPI suspeito no controle VF {indice}: tipo {tipo} offset {offset_atual_khz} kHz — escrita recusada"
+                ));
             }
             gravar_i32(
                 &mut control,
@@ -795,18 +1418,45 @@ mod win {
             );
         }
         nvapi.chamar(ID_VF_SET_CONTROL, &mut control)?;
-        // Leitura de volta: o que o driver aceitou de verdade.
-        let curva = ler_curva(nvapi)?;
-        let aceitos = offsets
-            .iter()
-            .filter_map(|(indice, _)| {
-                curva
-                    .pontos
+        // Leitura de volta honesta: todos os pontos pedidos
+        // precisam reaparecer, dentro do passo do pedido.
+        let curva = ler_curva(nvapi)
+            .map_err(|e| format!("escrito, mas a leitura de volta falhou: {e}"))?;
+        let mut aceitos: Vec<(u16, i32)> = Vec::new();
+        let mut divergentes: Vec<String> = Vec::new();
+        for (indice, pedido) in offsets {
+            match curva.pontos.iter().find(|p| p.indice == *indice) {
+                Some(ponto) => {
+                    aceitos.push((*indice, ponto.offset_mhz));
+                    if (ponto.offset_mhz - pedido).abs() > PASSO_MHZ {
+                        divergentes.push(format!(
+                            "ponto {indice}: pedido {pedido:+} MHz, relido {:+} MHz",
+                            ponto.offset_mhz
+                        ));
+                    }
+                }
+                None => divergentes.push(format!("ponto {indice}: sumiu na releitura")),
+            }
+        }
+        if aceitos.is_empty() {
+            return Err(format!(
+                "leitura de volta achou 0 de {} pontos VF — sucesso não confirmado",
+                offsets.len()
+            ));
+        }
+        if !divergentes.is_empty() {
+            return Err(format!(
+                "leitura de volta divergiu em {} de {} pontos ({})",
+                divergentes.len(),
+                offsets.len(),
+                divergentes
                     .iter()
-                    .find(|p| p.indice == *indice)
-                    .map(|p| (*indice, p.offset_mhz))
-            })
-            .collect();
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
         Ok(aceitos)
     }
 
@@ -835,12 +1485,24 @@ mod win {
         let mut status = vec![0u8; FAN_STATUS_TAM];
         gravar_u32(&mut status, 0, versao(1, FAN_STATUS_TAM));
         nvapi.chamar(ID_FAN_GET_STATUS, &mut status)?;
-        let quantidade = (ler_u32(&status, 4) as usize).min(32);
+        let quantidade_bruta = ler_u32(&status, 4);
+        if quantidade_bruta > 32 {
+            return Err(format!(
+                "layout NVAPI suspeito: {quantidade_bruta} fans no status — leitura recusada"
+            ));
+        }
+        let quantidade = quantidade_bruta as usize;
         let mut control = vec![0u8; FAN_CONTROL_TAM];
         gravar_u32(&mut control, 0, versao(1, FAN_CONTROL_TAM));
         let control_ok = nvapi.chamar(ID_FAN_GET_CONTROL, &mut control).is_ok();
         let qtd_control = if control_ok {
-            (ler_u32(&control, 8) as usize).min(32)
+            let bruta = ler_u32(&control, 8);
+            if bruta > 32 {
+                return Err(format!(
+                    "layout NVAPI suspeito: {bruta} fans no controle — leitura recusada"
+                ));
+            }
+            bruta as usize
         } else {
             0
         };
@@ -848,23 +1510,38 @@ mod win {
         for i in 0..quantidade {
             let item = 40 + i * 52;
             let id = ler_u32(&status, item);
+            if fans.iter().any(|f: &FanGpu| f.id == id) {
+                return Err(format!(
+                    "layout NVAPI suspeito: fan {id} repetido — leitura recusada"
+                ));
+            }
             let rpm = ler_u32(&status, item + 4);
             let min = ler_u32(&status, item + 8);
             let max = ler_u32(&status, item + 12);
             let nivel = ler_u32(&status, item + 16);
-            let mut manual = false;
+            let (mut manual, mut nivel_controle) = (false, None);
             for j in 0..qtd_control {
                 let citem = 44 + j * 44;
                 if ler_u32(&control, citem) == id {
-                    manual = ler_u32(&control, citem + 8) == 1;
+                    let modo = ler_u32(&control, citem + 8);
+                    if modo > 1 {
+                        return Err(format!(
+                            "layout NVAPI suspeito: fan {id} modo {modo} — leitura recusada"
+                        ));
+                    }
+                    manual = modo == 1;
+                    let nivel_c = ler_u32(&control, citem + 4);
+                    nivel_controle = if nivel_c <= 100 { Some(nivel_c) } else { None };
                 }
             }
+            let faixa_valida = min <= max && max > 0 && max <= 100;
             fans.push(FanGpu {
                 id,
                 rpm: Some(rpm),
                 nivel_pct: if nivel <= 100 { Some(nivel) } else { None },
-                min_pct: if min <= 100 { Some(min) } else { None },
-                max_pct: if max <= 100 && max > 0 { Some(max) } else { None },
+                nivel_controle_pct: nivel_controle,
+                min_pct: if faixa_valida { Some(min) } else { None },
+                max_pct: if faixa_valida { Some(max) } else { None },
                 manual,
             });
         }
@@ -872,39 +1549,139 @@ mod win {
     }
 
     /// Define nível manual (%) em todos os fans, ou volta ao
-    /// automático (None). Read-modify-write + leitura de volta.
+    /// automático (None). Manual exige min/max lidos de cada fan
+    /// e prende o nível à faixa de cada um; automático escreve
+    /// direto (só o read-modify-write do controle, sem depender
+    /// de leitura de status/modo anterior). Leitura de volta
+    /// confere modo e nível de controle relidos contra o pedido.
     fn escrever_fans(nvapi: &Nvapi, nivel_pct: Option<u32>) -> Result<Vec<FanGpu>, String> {
         let mut control = vec![0u8; FAN_CONTROL_TAM];
         gravar_u32(&mut control, 0, versao(1, FAN_CONTROL_TAM));
         nvapi.chamar(ID_FAN_GET_CONTROL, &mut control)?;
-        let quantidade = (ler_u32(&control, 8) as usize).min(32);
-        if quantidade == 0 {
-            return Err("driver não expôs controle de fan da GPU".into());
+        let quantidade_bruta = ler_u32(&control, 8);
+        if quantidade_bruta == 0 || quantidade_bruta > 32 {
+            return Err(format!(
+                "driver não expôs controle de fan da GPU ({quantidade_bruta} coolers)"
+            ));
         }
+        let quantidade = quantidade_bruta as usize;
+        // Esperado por cooler, para conferir a leitura de volta.
+        let mut esperado: Vec<(u32, Option<u32>)> = Vec::new();
+        let status_fans = match nivel_pct {
+            Some(_) => Some(ler_fans(nvapi)?),
+            None => None,
+        };
         for i in 0..quantidade {
             let item = 44 + i * 44;
+            let id = ler_u32(&control, item);
+            let modo_atual = ler_u32(&control, item + 8);
+            if modo_atual > 1 {
+                return Err(format!(
+                    "layout NVAPI suspeito: fan {id} modo {modo_atual} — escrita recusada"
+                ));
+            }
             match nivel_pct {
                 Some(nivel) => {
-                    gravar_u32(&mut control, item + 4, nivel.min(100));
+                    let fan = status_fans
+                        .as_ref()
+                        .and_then(|fans| fans.iter().find(|f| f.id == id))
+                        .ok_or_else(|| {
+                            format!("fan {id} sem status lido — escrita recusada")
+                        })?;
+                    let (min, max) = match (fan.min_pct, fan.max_pct) {
+                        (Some(min), Some(max)) => (min, max),
+                        _ => {
+                            return Err(format!(
+                                "fan {id} sem faixa min/max lida — nível manual desabilitado"
+                            ))
+                        }
+                    };
+                    let preso = nivel.clamp(min, max);
+                    gravar_u32(&mut control, item + 4, preso);
                     gravar_u32(&mut control, item + 8, 1); // manual
+                    esperado.push((id, Some(preso)));
                 }
                 None => {
                     gravar_u32(&mut control, item + 4, 0);
                     gravar_u32(&mut control, item + 8, 0); // auto
+                    esperado.push((id, None));
                 }
             }
         }
         nvapi.chamar(ID_FAN_SET_CONTROL, &mut control)?;
-        ler_fans(nvapi)
+        let fans = ler_fans(nvapi)
+            .map_err(|e| format!("escrito, mas a leitura de volta do fan falhou: {e}"))?;
+        if fans.is_empty() {
+            return Err(
+                "leitura de volta achou 0 fans — sucesso não confirmado".into(),
+            );
+        }
+        for (id, nivel_esperado) in &esperado {
+            let Some(fan) = fans.iter().find(|f| f.id == *id) else {
+                return Err(format!(
+                    "fan {id} sumiu na leitura de volta — sucesso não confirmado"
+                ));
+            };
+            match nivel_esperado {
+                Some(nivel) => {
+                    if !fan.manual {
+                        return Err(format!(
+                            "fan {id} relido em automático, pedido manual {nivel}%"
+                        ));
+                    }
+                    match fan.nivel_controle_pct {
+                        Some(relido) if relido.abs_diff(*nivel) <= 1 => {}
+                        Some(relido) => {
+                            return Err(format!(
+                                "fan {id} relido em {relido}% no controle, pedido {nivel}%"
+                            ))
+                        }
+                        None => {
+                            return Err(format!(
+                                "fan {id} sem nível de controle relido — sucesso não confirmado"
+                            ))
+                        }
+                    }
+                }
+                None => {
+                    if fan.manual {
+                        return Err(format!(
+                            "fan {id} relido em manual, pedido automático"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(fans)
+    }
+
+    fn descrever_fans(fans: &[FanGpu]) -> String {
+        fans.iter()
+            .map(|f| {
+                format!(
+                    "fan {}: {}%{}",
+                    f.id,
+                    f.nivel_controle_pct
+                        .or(f.nivel_pct)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "sem leitura".into()),
+                    if f.manual { " manual" } else { " automático" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     // ---------------- NVML (oficial, documentada) ----------------
     type NvmlRet = i32;
     struct Nvml {
         modulo: Handle,
+        aparelhos: Vec<usize>,
         aparelho: usize,
         nome: Option<String>,
         driver: Option<String>,
+        /// PCI (bus, device) de cada aparelho, quando exposto.
+        pci: Vec<Option<(u32, u32)>>,
     }
     impl Drop for Nvml {
         fn drop(&mut self) {
@@ -919,12 +1696,8 @@ mod win {
     }
     impl Nvml {
         fn abrir() -> Result<Nvml, String> {
-            let mut candidatos = candidatos_dll("nvml.dll");
-            candidatos.push(
-                r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll".to_string(),
-            );
-            let modulo = carregar(&candidatos)
-                .ok_or("sem GPU NVIDIA — nvml.dll não encontrada")?;
+            let modulo = carregar_system32("nvml.dll")
+                .map_err(|e| format!("sem GPU NVIDIA — {e}"))?;
             let iniciar: Option<unsafe extern "system" fn() -> NvmlRet> =
                 simbolo(modulo, "nvmlInit_v2").or_else(|| simbolo(modulo, "nvmlInit"));
             let Some(iniciar) = iniciar else {
@@ -942,25 +1715,32 @@ mod win {
                 unsafe { FreeLibrary(modulo) };
                 return Err("NVML sem lista de aparelhos".into());
             };
-            let mut aparelho: usize = 0;
-            if unsafe { pegar(0, &mut aparelho) } != 0 || aparelho == 0 {
+            let quantidade: u32 = match simbolo::<
+                unsafe extern "system" fn(*mut u32) -> NvmlRet,
+            >(modulo, "nvmlDeviceGetCount_v2")
+            .or_else(|| simbolo(modulo, "nvmlDeviceGetCount"))
+            {
+                Some(contar) => {
+                    let mut q: u32 = 0;
+                    if unsafe { contar(&mut q) } != 0 || q == 0 || q > 64 {
+                        unsafe { FreeLibrary(modulo) };
+                        return Err("NVML não achou GPU NVIDIA".into());
+                    }
+                    q
+                }
+                None => 1,
+            };
+            let mut aparelhos = Vec::new();
+            for indice in 0..quantidade {
+                let mut aparelho: usize = 0;
+                if unsafe { pegar(indice, &mut aparelho) } == 0 && aparelho != 0 {
+                    aparelhos.push(aparelho);
+                }
+            }
+            if aparelhos.is_empty() {
                 unsafe { FreeLibrary(modulo) };
                 return Err("NVML não achou GPU NVIDIA".into());
             }
-            let nome = simbolo::<unsafe extern "system" fn(usize, *mut u8, u32) -> NvmlRet>(
-                modulo,
-                "nvmlDeviceGetName",
-            )
-            .and_then(|f| {
-                let mut buffer = [0u8; 96];
-                if unsafe { f(aparelho, buffer.as_mut_ptr(), 96) } == 0 {
-                    let fim = buffer.iter().position(|b| *b == 0).unwrap_or(96);
-                    let texto = String::from_utf8_lossy(&buffer[..fim]).trim().to_string();
-                    if texto.is_empty() { None } else { Some(texto) }
-                } else {
-                    None
-                }
-            });
             let driver = simbolo::<unsafe extern "system" fn(*mut u8, u32) -> NvmlRet>(
                 modulo,
                 "nvmlSystemGetDriverVersion",
@@ -975,7 +1755,62 @@ mod win {
                     None
                 }
             });
-            Ok(Nvml { modulo, aparelho, nome, driver })
+            let mut nvml = Nvml {
+                modulo,
+                aparelho: aparelhos[0],
+                aparelhos,
+                nome: None,
+                driver,
+                pci: Vec::new(),
+            };
+            nvml.pci = nvml
+                .aparelhos
+                .iter()
+                .map(|aparelho| nvml.pci_do_aparelho(*aparelho))
+                .collect();
+            nvml.escolher(0);
+            Ok(nvml)
+        }
+
+        fn pci_do_aparelho(&self, aparelho: usize) -> Option<(u32, u32)> {
+            // nvmlPciInfo v2/v3: busId[32], domain, bus, device…
+            // Só _v3/_v2 têm esse layout; a v1 (busId[16]) não é
+            // usada — sem _v2/_v3 o casamento fica impossível e
+            // a escrita desabilita quando há NVAPI junto.
+            let f: unsafe extern "system" fn(usize, *mut u8) -> NvmlRet =
+                simbolo(self.modulo, "nvmlDeviceGetPciInfo_v3")
+                    .or_else(|| simbolo(self.modulo, "nvmlDeviceGetPciInfo_v2"))?;
+            let mut buffer = [0u8; 128];
+            if unsafe { f(aparelho, buffer.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let bus = ler_u32(&buffer, 36);
+            let device = ler_u32(&buffer, 40);
+            if bus <= 255 && device <= 31 {
+                Some((bus, device))
+            } else {
+                None
+            }
+        }
+
+        fn escolher(&mut self, indice: usize) {
+            if let Some(aparelho) = self.aparelhos.get(indice) {
+                self.aparelho = *aparelho;
+            }
+            self.nome = simbolo::<unsafe extern "system" fn(usize, *mut u8, u32) -> NvmlRet>(
+                self.modulo,
+                "nvmlDeviceGetName",
+            )
+            .and_then(|f| {
+                let mut buffer = [0u8; 96];
+                if unsafe { f(self.aparelho, buffer.as_mut_ptr(), 96) } == 0 {
+                    let fim = buffer.iter().position(|b| *b == 0).unwrap_or(96);
+                    let texto = String::from_utf8_lossy(&buffer[..fim]).trim().to_string();
+                    if texto.is_empty() { None } else { Some(texto) }
+                } else {
+                    None
+                }
+            });
         }
 
         fn erro_texto(&self, codigo: NvmlRet) -> String {
@@ -1070,8 +1905,9 @@ mod win {
             let f: unsafe extern "system" fn(usize, u32, *mut u32) -> NvmlRet =
                 simbolo(self.modulo, "nvmlDeviceGetTemperature")?;
             let mut temp: u32 = 0;
-            if unsafe { f(self.aparelho, 0, &mut temp) } == 0 && temp <= 120 {
-                Some(temp as f64)
+            if unsafe { f(self.aparelho, 0, &mut temp) } == 0 {
+                // >120 °C é emergência (100%), não "sem leitura".
+                temp_de_leitura(temp)
             } else {
                 None
             }
@@ -1102,18 +1938,87 @@ mod win {
                 Err(self.erro_texto(codigo))
             }
         }
+
+        fn mem_faixa(&self) -> Option<(i32, i32)> {
+            faixa_efetiva(
+                self.ler_par_i32("nvmlDeviceGetMemClkMinMaxVfOffset"),
+                MEM_OFFSET_LIMITES_MHZ,
+            )
+        }
+        fn temp_faixa(&self) -> Option<(i32, i32)> {
+            let lida = match (self.temp_limiar(4), self.temp_limiar(6)) {
+                (Some(min), Some(max)) => Some((min, max)),
+                _ => None,
+            };
+            faixa_efetiva(lida, TEMP_LIMIT_LIMITES_C)
+        }
+        /// (padrão mW, atual mW, faixa % efetiva, faixa mW da placa)
+        fn power_info(&self) -> Option<(u32, Option<u32>, (i32, i32), (u32, u32))> {
+            let padrao = self.ler_u32("nvmlDeviceGetPowerManagementDefaultLimit")?;
+            // Sanidade: padrão plausível de placa (10 W–2000 W).
+            if !(10_000..=2_000_000).contains(&padrao) {
+                return None;
+            }
+            let (min_mw, max_mw) =
+                self.ler_par_u32("nvmlDeviceGetPowerManagementLimitConstraints")?;
+            if min_mw == 0 || min_mw > max_mw || max_mw > 2_000_000 {
+                return None;
+            }
+            let faixa_pct = faixa_efetiva(
+                Some((
+                    (min_mw as f64 / padrao as f64 * 100.0).round() as i32,
+                    (max_mw as f64 / padrao as f64 * 100.0).round() as i32,
+                )),
+                POWER_LIMIT_LIMITES_PCT,
+            )?;
+            let atual = self.ler_u32("nvmlDeviceGetPowerManagementLimit");
+            Some((padrao, atual, faixa_pct, (min_mw, max_mw)))
+        }
     }
 
     // ---------------- Gerenciador ----------------
+
+    /// Valores de antes do primeiro aplicar nesta sessão, para
+    /// reset/fechar restaurarem o que foi mexido (incl. temp
+    /// limit). `None` = ainda não guardado/não mexido.
+    #[derive(Default)]
+    struct Originais {
+        offsets_vf: Option<Vec<(u16, i32)>>,
+        mem_mhz: Option<i32>,
+        power_mw: Option<u32>,
+        temp_limit_c: Option<i32>,
+        /// Some(None) = fan estava automático; Some(Some(pct)) =
+        /// estava manual nesse nível (todos os fans iguais).
+        fan: Option<Option<u32>>,
+    }
+
     struct Interno {
         nvapi: Option<Nvapi>,
         nvml: Option<Nvml>,
         motivo: Option<String>,
-        /// Curva de fan ativa (enforçada no tick).
-        curva_fan: Vec<PontoFan>,
+        /// NVAPI e NVML presentes mas sem casamento PCI seguro:
+        /// toda escrita desabilitada com este motivo.
+        escrita_desabilitada: Option<String>,
+        modo_fan: ModoFan,
         ultimo_pct_fan: Option<u32>,
-        /// Algo foi aplicado nesta sessão (para restaurar ao fechar).
+        falhas_tick: u32,
+        proxima_tentativa_tick: u64,
+        tick_contador: u64,
+        aviso_fan: Option<String>,
+        /// Algo foi escrito (ou tentado) nesta sessão: fechar
+        /// restaura. Marcado antes da escrita, para escrita
+        /// parcial com leitura de volta falha também restaurar.
         aplicado: bool,
+        originais: Originais,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum ModoAplicar {
+        Aplicar,
+        /// Botão Reset: padrão da placa (ou original guardado).
+        Reset,
+        /// Fechar: só restaura o que esta sessão mexeu.
+        Fechar,
     }
 
     pub struct GerenciadorTuning {
@@ -1127,14 +2032,53 @@ mod win {
 
     impl GerenciadorTuning {
         pub fn novo() -> Self {
-            let (nvapi, motivo_nvapi) = match Nvapi::abrir() {
+            let (mut nvapi, motivo_nvapi) = match Nvapi::abrir() {
                 Ok(n) => (Some(n), None),
                 Err(e) => (None, Some(e)),
             };
-            let (nvml, motivo_nvml) = match Nvml::abrir() {
+            let (mut nvml, motivo_nvml) = match Nvml::abrir() {
                 Ok(n) => (Some(n), None),
                 Err(e) => (None, Some(e)),
             };
+            // Casamento NVAPI×NVML na mesma GPU por PCI bus/device.
+            // Com os dois subsistemas presentes e sem casamento
+            // seguro, nenhuma escrita acontece (curva/fans numa
+            // placa e temperatura do failsafe noutra, nunca).
+            let mut escrita_desabilitada: Option<String> = None;
+            if let (Some(api), Some(ml)) = (&mut nvapi, &mut nvml) {
+                let pci_api: Vec<(u32, u32)> =
+                    api.pci.iter().filter_map(|p| *p).collect();
+                let pci_ml: Vec<(u32, u32)> =
+                    ml.pci.iter().filter_map(|p| *p).collect();
+                // Índices originais: só casa se todos expõem PCI.
+                let casamento = if pci_api.len() == api.pci.len()
+                    && pci_ml.len() == ml.pci.len()
+                {
+                    casar_gpu(&pci_api, &pci_ml)
+                } else {
+                    None
+                };
+                match casamento {
+                    Some((i, j)) => {
+                        api.escolher(i);
+                        ml.escolher(j);
+                        crate::log(&format!(
+                            "tuning GPU casada por PCI bus/device {:?}: {}",
+                            pci_api[i],
+                            ml.nome.clone().unwrap_or_else(|| "?".into())
+                        ));
+                    }
+                    None => {
+                        escrita_desabilitada = Some(
+                            "NVAPI e NVML não casaram na mesma GPU por PCI bus/device — escrita de tuning desabilitada"
+                                .into(),
+                        );
+                        crate::log(
+                            "tuning GPU: sem casamento PCI NVAPI×NVML, escrita desabilitada",
+                        );
+                    }
+                }
+            }
             let motivo = if nvapi.is_none() && nvml.is_none() {
                 Some(
                     motivo_nvapi
@@ -1152,9 +2096,15 @@ mod win {
                     nvapi,
                     nvml,
                     motivo,
-                    curva_fan: Vec::new(),
+                    escrita_desabilitada,
+                    modo_fan: ModoFan::Automatico,
                     ultimo_pct_fan: None,
+                    falhas_tick: 0,
+                    proxima_tentativa_tick: 0,
+                    tick_contador: 0,
+                    aviso_fan: None,
                     aplicado: false,
+                    originais: Originais::default(),
                 }),
             }
         }
@@ -1175,56 +2125,104 @@ mod win {
                 return estado;
             }
             estado.disponivel = true;
+            let escrita_liberada = interno.escrita_desabilitada.is_none();
+            if let Some(motivo) = &interno.escrita_desabilitada {
+                estado.avisos.push(motivo.clone());
+            }
+            let mut temp_legivel = false;
             if let Some(nvml) = &interno.nvml {
                 estado.gpu_nome = nvml.nome.clone();
                 estado.driver = nvml.driver.clone();
                 estado.mem_offset_mhz = nvml.ler_i32("nvmlDeviceGetMemClkVfOffset");
-                estado.mem_offset_faixa =
-                    nvml.ler_par_i32("nvmlDeviceGetMemClkMinMaxVfOffset");
-                let padrao_mw = nvml.ler_u32("nvmlDeviceGetPowerManagementDefaultLimit");
-                let atual_mw = nvml.ler_u32("nvmlDeviceGetPowerManagementLimit");
-                if let (Some(padrao), Some(atual)) = (padrao_mw, atual_mw) {
-                    if padrao > 0 {
-                        estado.power_padrao_w = Some(padrao as f64 / 1000.0);
-                        estado.power_limit_pct =
-                            Some((atual as f64 / padrao as f64 * 100.0).round() as i32);
-                    }
+                estado.mem_offset_faixa = nvml.mem_faixa();
+                if estado.mem_offset_faixa.is_none() {
+                    estado.avisos.push(
+                        "memória: driver não expôs faixa MinMax — controle desabilitado"
+                            .into(),
+                    );
                 }
-                if let (Some(padrao), Some((min_mw, max_mw))) = (
-                    padrao_mw,
-                    nvml.ler_par_u32("nvmlDeviceGetPowerManagementLimitConstraints"),
-                ) {
-                    if padrao > 0 {
-                        estado.power_limit_faixa_pct = Some((
-                            (min_mw as f64 / padrao as f64 * 100.0).round() as i32,
-                            (max_mw as f64 / padrao as f64 * 100.0).round() as i32,
-                        ));
+                match nvml.power_info() {
+                    Some((padrao, atual, faixa_pct, _)) => {
+                        estado.power_padrao_w = Some(padrao as f64 / 1000.0);
+                        estado.power_limit_faixa_pct = Some(faixa_pct);
+                        if let Some(atual) = atual {
+                            estado.power_limit_pct =
+                                Some((atual as f64 / padrao as f64 * 100.0).round() as i32);
+                        }
                     }
+                    None => estado.avisos.push(
+                        "power limit: driver não expôs padrão/faixa — controle desabilitado"
+                            .into(),
+                    ),
                 }
                 estado.temp_limit_c = nvml.temp_limiar(5);
-                if let (Some(min), Some(max)) = (nvml.temp_limiar(4), nvml.temp_limiar(6)) {
-                    if min < max {
-                        estado.temp_limit_faixa = Some((min, max));
-                    }
+                estado.temp_limit_faixa = nvml.temp_faixa();
+                if estado.temp_limit_faixa.is_none() {
+                    estado.avisos.push(
+                        "temp limit: driver não expôs faixa — controle desabilitado"
+                            .into(),
+                    );
                 }
+                temp_legivel = nvml.temp_c().is_some();
+                estado.escrita.memoria =
+                    escrita_liberada && estado.mem_offset_faixa.is_some();
+                estado.escrita.power_limit =
+                    escrita_liberada && estado.power_limit_faixa_pct.is_some();
+                estado.escrita.temp_limit =
+                    escrita_liberada && estado.temp_limit_faixa.is_some();
+            } else {
+                estado.avisos.push(
+                    "NVML indisponível: memória, power limit, temp limit e temperatura do failsafe fora"
+                        .into(),
+                );
             }
             if let Some(nvapi) = &interno.nvapi {
                 if estado.gpu_nome.is_none() {
                     estado.gpu_nome = nvapi.nome.clone();
                 }
                 match ler_curva(nvapi) {
-                    Ok(curva) => estado.curva = curva.pontos,
+                    Ok(curva) => {
+                        estado.curva = curva.pontos;
+                        estado.core_offset_faixa =
+                            Some((CORE_OFFSET_MIN_MHZ, CORE_OFFSET_MAX_MHZ));
+                        estado.escrita.curva_vf = escrita_liberada;
+                        estado.escrita.core_offset = escrita_liberada;
+                    }
                     Err(e) => estado.avisos.push(format!("curva VF: {e}")),
                 }
                 estado.tensao_mv = ler_tensao_mv(nvapi);
                 match ler_fans(nvapi) {
-                    Ok(fans) => estado.fans = fans,
+                    Ok(fans) => {
+                        estado.fan_faixa_pct = faixa_fan_agregada(&fans);
+                        if estado.fan_faixa_pct.is_none() {
+                            estado.avisos.push(
+                                "fans da GPU: sem faixa min/max lida — manual/curva desabilitados"
+                                    .into(),
+                            );
+                        }
+                        estado.fans = fans;
+                    }
                     Err(e) => estado.avisos.push(format!("fans da GPU: {e}")),
+                }
+                estado.escrita.fan_automatico = escrita_liberada;
+                let fan_com_failsafe = escrita_liberada
+                    && estado.fan_faixa_pct.is_some()
+                    && temp_legivel;
+                estado.escrita.fan_manual = fan_com_failsafe;
+                estado.escrita.curva_fan = fan_com_failsafe;
+                if estado.fan_faixa_pct.is_some() && !temp_legivel {
+                    estado.avisos.push(
+                        "fan manual/curva desabilitados: sem leitura de temperatura para o failsafe"
+                            .into(),
+                    );
                 }
             } else {
                 estado
                     .avisos
                     .push("NVAPI indisponível: curva VF e fans da GPU fora".into());
+            }
+            if let Some(aviso) = &interno.aviso_fan {
+                estado.avisos.push(aviso.clone());
             }
             estado
         }
@@ -1238,85 +2236,87 @@ mod win {
         }
 
         pub fn aplicar(&self, perfil: &PerfilTuning) -> ResultadoAplicar {
+            self.aplicar_modo(perfil, ModoAplicar::Aplicar)
+        }
+
+        pub fn reset(&self) -> ResultadoAplicar {
+            self.aplicar_modo(
+                &PerfilTuning::padrao("padrão da placa"),
+                ModoAplicar::Reset,
+            )
+        }
+
+        fn aplicar_modo(
+            &self,
+            perfil: &PerfilTuning,
+            modo: ModoAplicar,
+        ) -> ResultadoAplicar {
             let perfil = perfil.clone().validado();
-            let mut interno = self.travar();
+            let mut guard = self.travar();
+            // Campos disjuntos: nvapi/nvml emprestados enquanto
+            // aplicado/originais/modo mudam.
+            let Interno {
+                nvapi,
+                nvml,
+                escrita_desabilitada,
+                modo_fan,
+                ultimo_pct_fan,
+                falhas_tick,
+                proxima_tentativa_tick,
+                aviso_fan,
+                aplicado,
+                originais,
+                ..
+            } = &mut *guard;
             let mut linhas: Vec<LinhaResultado> = Vec::new();
-            if interno.nvapi.is_none() && interno.nvml.is_none() {
-                return ResultadoAplicar {
-                    linhas: vec![LinhaResultado::erro(
-                        "Tuning",
-                        "aplicar".into(),
-                        interno
-                            .motivo
-                            .clone()
-                            .unwrap_or_else(|| "sem GPU NVIDIA".into()),
-                    )],
-                };
-            }
+            let desabilitada = escrita_desabilitada.clone();
 
             // 1) Curva VF + offset uniforme do núcleo (NVAPI).
-            if let Some(nvapi) = &interno.nvapi {
-                match ler_curva(nvapi) {
-                    Ok(curva) => {
-                        let editados = if perfil.curva_vf.is_empty() {
-                            Ok(Vec::new())
-                        } else {
-                            validar_curva(&curva.pontos, &perfil.curva_vf)
-                        };
-                        match editados {
-                            Ok(editados) => {
-                                // Offset final por ponto: alvo-base
-                                // nos editados, core_offset nos demais.
-                                let mut offsets: Vec<(u16, i32)> = Vec::new();
-                                for ponto in &curva.pontos {
-                                    let offset = match editados
-                                        .iter()
-                                        .find(|e| e.indice == ponto.indice)
-                                    {
-                                        Some(e) => {
-                                            e.alvo_mhz - ponto.base_mhz
-                                                + perfil.core_offset_mhz
-                                        }
-                                        None => perfil.core_offset_mhz,
-                                    };
-                                    offsets.push((
-                                        ponto.indice,
-                                        offset.clamp(-OFFSET_MAX_MHZ, OFFSET_MAX_MHZ),
-                                    ));
-                                }
+            let restaurar_vf = modo != ModoAplicar::Aplicar
+                && originais.offsets_vf.is_some();
+            let pular_vf = modo == ModoAplicar::Fechar && !restaurar_vf;
+            if !pular_vf {
+                if let Some(motivo) = &desabilitada {
+                    linhas.push(LinhaResultado::erro(
+                        "Curva VF / núcleo",
+                        "aplicar".into(),
+                        motivo.clone(),
+                    ));
+                } else if nvapi.is_none() {
+                    linhas.push(LinhaResultado::erro(
+                        "Curva VF / núcleo",
+                        format!("núcleo {:+} MHz", perfil.core_offset_mhz),
+                        "NVAPI indisponível — curva VF não escrita".into(),
+                    ));
+                } else if let Some(nvapi) = nvapi.as_ref() {
+                    match ler_curva(nvapi) {
+                        Ok(curva) => {
+                            if restaurar_vf {
+                                let offsets: Vec<(u16, i32)> = originais
+                                    .offsets_vf
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|(i, o)| {
+                                        (i, o.clamp(-OFFSET_MAX_MHZ, OFFSET_MAX_MHZ))
+                                    })
+                                    .collect();
                                 let pedido = format!(
-                                    "núcleo {:+} MHz, {} ponto(s) da curva",
-                                    perfil.core_offset_mhz,
-                                    editados.len()
+                                    "restaurar offsets originais ({} pontos)",
+                                    offsets.len()
                                 );
+                                *aplicado = true;
                                 match escrever_offsets(nvapi, curva.mascara, &offsets) {
                                     Ok(aceitos) => {
-                                        let divergentes = aceitos
-                                            .iter()
-                                            .filter(|(indice, aceito)| {
-                                                offsets
-                                                    .iter()
-                                                    .find(|(i, _)| i == indice)
-                                                    .map(|(_, pedido)| pedido != aceito)
-                                                    .unwrap_or(false)
-                                            })
-                                            .count();
-                                        let aceito = if divergentes == 0 {
-                                            format!(
-                                                "curva aceita como pedida ({} pontos relidos)",
-                                                aceitos.len()
-                                            )
-                                        } else {
-                                            format!(
-                                                "driver aceitou com ajuste em {divergentes} ponto(s) (relido)"
-                                            )
-                                        };
+                                        originais.offsets_vf = None;
                                         linhas.push(LinhaResultado::ok(
                                             "Curva VF / núcleo",
                                             pedido,
-                                            aceito,
+                                            format!(
+                                                "offsets originais relidos ({} pontos)",
+                                                aceitos.len()
+                                            ),
                                         ));
-                                        interno.aplicado = true;
                                     }
                                     Err(e) => linhas.push(LinhaResultado::erro(
                                         "Curva VF / núcleo",
@@ -1324,265 +2324,951 @@ mod win {
                                         e,
                                     )),
                                 }
+                            } else {
+                                let editados = if perfil.curva_vf.is_empty() {
+                                    Ok(Vec::new())
+                                } else {
+                                    validar_curva(&curva.pontos, &perfil.curva_vf)
+                                };
+                                match editados.and_then(|editados| {
+                                    offsets_finais(
+                                        &curva.pontos,
+                                        &editados,
+                                        perfil.core_offset_mhz,
+                                    )
+                                    .map(|finais| (editados, finais))
+                                }) {
+                                    Ok((editados, finais)) => {
+                                        let nota_core = if finais.core_aplicado_mhz
+                                            != perfil.core_offset_mhz
+                                        {
+                                            format!(
+                                                " (pedido {:+} preso ao teto conservador)",
+                                                perfil.core_offset_mhz
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
+                                        let pedido = format!(
+                                            "núcleo {:+} MHz{}, {} ponto(s) da curva",
+                                            finais.core_aplicado_mhz,
+                                            nota_core,
+                                            editados.len()
+                                        );
+                                        if originais.offsets_vf.is_none() {
+                                            originais.offsets_vf = Some(
+                                                curva
+                                                    .pontos
+                                                    .iter()
+                                                    .map(|p| (p.indice, p.offset_mhz))
+                                                    .collect(),
+                                            );
+                                        }
+                                        // Marcado antes da escrita: parcial
+                                        // com leitura de volta falha também
+                                        // restaura ao fechar.
+                                        *aplicado = true;
+                                        match escrever_offsets(
+                                            nvapi,
+                                            curva.mascara,
+                                            &finais.offsets,
+                                        ) {
+                                            Ok(aceitos) => linhas.push(
+                                                LinhaResultado::ok(
+                                                    "Curva VF / núcleo",
+                                                    pedido,
+                                                    format!(
+                                                        "curva relida como pedida ({} pontos)",
+                                                        aceitos.len()
+                                                    ),
+                                                ),
+                                            ),
+                                            Err(e) => linhas.push(
+                                                LinhaResultado::erro(
+                                                    "Curva VF / núcleo",
+                                                    pedido,
+                                                    e,
+                                                ),
+                                            ),
+                                        }
+                                    }
+                                    Err(e) => linhas.push(LinhaResultado::erro(
+                                        "Curva VF / núcleo",
+                                        "curva editada".into(),
+                                        e,
+                                    )),
+                                }
                             }
-                            Err(e) => linhas.push(LinhaResultado::erro(
-                                "Curva VF / núcleo",
-                                "curva editada".into(),
-                                e,
-                            )),
                         }
+                        Err(e) => linhas.push(LinhaResultado::erro(
+                            "Curva VF / núcleo",
+                            format!("núcleo {:+} MHz", perfil.core_offset_mhz),
+                            e,
+                        )),
                     }
-                    Err(e) => linhas.push(LinhaResultado::erro(
-                        "Curva VF / núcleo",
-                        format!("núcleo {:+} MHz", perfil.core_offset_mhz),
-                        e,
-                    )),
                 }
             }
 
             // 2) Memória, power e temp limit (NVML oficial).
-            let mut aplicado_nvml = false;
-            if let Some(nvml) = &interno.nvml {
-                if let Some(mem) = perfil.mem_offset_mhz {
-                    let faixa = nvml.ler_par_i32("nvmlDeviceGetMemClkMinMaxVfOffset");
-                    let alvo = prender_faixa(mem, faixa);
-                    let pedido = format!("memória {alvo:+} MHz");
-                    match nvml.escrever_i32("nvmlDeviceSetMemClkVfOffset", alvo) {
-                        Ok(()) => {
-                            let aceito = nvml
-                                .ler_i32("nvmlDeviceGetMemClkVfOffset")
-                                .map(|v| format!("{v:+} MHz (relido)"))
-                                .unwrap_or_else(|| "sem leitura de volta".into());
-                            linhas.push(LinhaResultado::ok("Memória", pedido, aceito));
-                            aplicado_nvml = true;
-                        }
-                        Err(e) => {
-                            linhas.push(LinhaResultado::erro("Memória", pedido, e))
-                        }
+            // Pedidos por modo: aplicar usa o perfil; reset usa o
+            // original guardado ou o padrão; fechar só o original.
+            let mem_pedido: Option<i32> = match modo {
+                ModoAplicar::Aplicar => perfil.mem_offset_mhz,
+                ModoAplicar::Reset => {
+                    originais.mem_mhz.or(perfil.mem_offset_mhz)
+                }
+                ModoAplicar::Fechar => originais.mem_mhz,
+            };
+            let power_mw_original: Option<u32> = if modo == ModoAplicar::Aplicar {
+                None
+            } else {
+                originais.power_mw
+            };
+            let power_pedido_pct: Option<i32> = match modo {
+                ModoAplicar::Aplicar => perfil.power_limit_pct,
+                ModoAplicar::Reset => {
+                    if power_mw_original.is_some() {
+                        None
+                    } else {
+                        perfil.power_limit_pct
                     }
                 }
-                if let Some(pct) = perfil.power_limit_pct {
-                    let padrao_mw =
-                        nvml.ler_u32("nvmlDeviceGetPowerManagementDefaultLimit");
-                    match padrao_mw {
-                        Some(padrao) if padrao > 0 => {
-                            let faixa = nvml
-                                .ler_par_u32("nvmlDeviceGetPowerManagementLimitConstraints")
-                                .map(|(min, max)| {
-                                    (
-                                        (min as f64 / padrao as f64 * 100.0).round() as i32,
-                                        (max as f64 / padrao as f64 * 100.0).round() as i32,
-                                    )
-                                });
-                            let alvo_pct = prender_faixa(pct, faixa);
-                            let alvo_mw =
-                                (padrao as f64 * alvo_pct as f64 / 100.0).round() as u32;
-                            let pedido = format!(
-                                "power limit {alvo_pct}% ({:.0} W)",
-                                alvo_mw as f64 / 1000.0
-                            );
-                            match nvml
-                                .escrever_u32("nvmlDeviceSetPowerManagementLimit", alvo_mw)
-                            {
-                                Ok(()) => {
-                                    let aceito = nvml
-                                        .ler_u32("nvmlDeviceGetPowerManagementLimit")
-                                        .map(|mw| {
-                                            format!(
-                                                "{}% ({:.0} W, relido)",
-                                                (mw as f64 / padrao as f64 * 100.0)
-                                                    .round() as i32,
-                                                mw as f64 / 1000.0
-                                            )
-                                        })
-                                        .unwrap_or_else(|| "sem leitura de volta".into());
-                                    linhas.push(LinhaResultado::ok(
-                                        "Power limit",
-                                        pedido,
-                                        aceito,
-                                    ));
-                                    aplicado_nvml = true;
-                                }
-                                Err(e) => linhas.push(LinhaResultado::erro(
-                                    "Power limit",
-                                    pedido,
-                                    e,
-                                )),
-                            }
-                        }
-                        _ => linhas.push(LinhaResultado::erro(
-                            "Power limit",
-                            format!("{pct}%"),
-                            "driver não expôs o power limit padrão".into(),
+                ModoAplicar::Fechar => None,
+            };
+            let temp_pedido: Option<i32> = match modo {
+                ModoAplicar::Aplicar => perfil.temp_limit_c,
+                ModoAplicar::Reset | ModoAplicar::Fechar => {
+                    originais.temp_limit_c
+                }
+            };
+
+            if let Some(mem) = mem_pedido {
+                let pedido = format!("memória {mem:+} MHz");
+                if let Some(motivo) = &desabilitada {
+                    linhas.push(LinhaResultado::erro("Memória", pedido, motivo.clone()));
+                } else if nvml.is_none() {
+                    linhas.push(LinhaResultado::erro(
+                        "Memória",
+                        pedido,
+                        "NVML indisponível — memória não escrita".into(),
+                    ));
+                } else if let Some(nvml) = nvml.as_ref() {
+                    match prender_faixa(mem, nvml.mem_faixa()) {
+                        None => linhas.push(LinhaResultado::erro(
+                            "Memória",
+                            pedido,
+                            "driver não expôs faixa MinMax da memória — controle desabilitado, nada escrito"
+                                .into(),
                         )),
-                    }
-                }
-                if let Some(temp) = perfil.temp_limit_c {
-                    let faixa = match (nvml.temp_limiar(4), nvml.temp_limiar(6)) {
-                        (Some(min), Some(max)) if min < max => Some((min, max)),
-                        _ => None,
-                    };
-                    let alvo = prender_faixa(temp, faixa);
-                    let pedido = format!("temp limit {alvo} °C");
-                    match nvml.escrever_temp_limiar(alvo) {
-                        Ok(()) => {
-                            let aceito = nvml
-                                .temp_limiar(5)
-                                .map(|v| format!("{v} °C (relido)"))
-                                .unwrap_or_else(|| "sem leitura de volta".into());
-                            linhas.push(LinhaResultado::ok("Temp limit", pedido, aceito));
-                            aplicado_nvml = true;
-                        }
-                        Err(e) => {
-                            linhas.push(LinhaResultado::erro("Temp limit", pedido, e))
+                        Some(alvo) => {
+                            let original_guardado =
+                                originais.mem_mhz.is_some();
+                            let atual = nvml.ler_i32("nvmlDeviceGetMemClkVfOffset");
+                            if !original_guardado && atual.is_none() {
+                                linhas.push(LinhaResultado::erro(
+                                    "Memória",
+                                    pedido,
+                                    "não li o offset atual para guardar o original — nada escrito"
+                                        .into(),
+                                ));
+                            } else {
+                                if !original_guardado {
+                                    originais.mem_mhz = atual;
+                                }
+                                *aplicado = true;
+                                match nvml
+                                    .escrever_i32("nvmlDeviceSetMemClkVfOffset", alvo)
+                                {
+                                    Ok(()) => match nvml
+                                        .ler_i32("nvmlDeviceGetMemClkVfOffset")
+                                    {
+                                        Some(relido)
+                                            if (relido - alvo).abs() <= 5 =>
+                                        {
+                                            if modo != ModoAplicar::Aplicar {
+                                                originais.mem_mhz = None;
+                                            }
+                                            linhas.push(LinhaResultado::ok(
+                                                "Memória",
+                                                format!("memória {alvo:+} MHz"),
+                                                format!("{relido:+} MHz (relido)"),
+                                            ));
+                                        }
+                                        Some(relido) => linhas.push(
+                                            LinhaResultado::erro(
+                                                "Memória",
+                                                format!("memória {alvo:+} MHz"),
+                                                format!(
+                                                    "leitura de volta divergiu: {relido:+} MHz"
+                                                ),
+                                            ),
+                                        ),
+                                        None => linhas.push(LinhaResultado::erro(
+                                            "Memória",
+                                            format!("memória {alvo:+} MHz"),
+                                            "escrito, mas a leitura de volta falhou"
+                                                .into(),
+                                        )),
+                                    },
+                                    Err(e) => linhas.push(LinhaResultado::erro(
+                                        "Memória",
+                                        format!("memória {alvo:+} MHz"),
+                                        e,
+                                    )),
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            if aplicado_nvml {
-                interno.aplicado = true;
+            if power_pedido_pct.is_some() || power_mw_original.is_some() {
+                let pedido = match (power_pedido_pct, power_mw_original) {
+                    (_, Some(mw)) => {
+                        format!("restaurar power limit original ({:.0} W)", mw as f64 / 1000.0)
+                    }
+                    (Some(pct), None) => format!("power limit {pct}%"),
+                    _ => "power limit".into(),
+                };
+                if let Some(motivo) = &desabilitada {
+                    linhas.push(LinhaResultado::erro(
+                        "Power limit",
+                        pedido,
+                        motivo.clone(),
+                    ));
+                } else if nvml.is_none() {
+                    linhas.push(LinhaResultado::erro(
+                        "Power limit",
+                        pedido,
+                        "NVML indisponível — power limit não escrito".into(),
+                    ));
+                } else if let Some(nvml) = nvml.as_ref() {
+                    match nvml.power_info() {
+                        None => linhas.push(LinhaResultado::erro(
+                            "Power limit",
+                            pedido,
+                            "driver não expôs power padrão/faixa — controle desabilitado, nada escrito"
+                                .into(),
+                        )),
+                        Some((padrao, atual, faixa_pct, (min_mw, max_mw))) => {
+                            let alvo_mw: Option<u32> =
+                                match (power_pedido_pct, power_mw_original) {
+                                    (_, Some(mw)) => {
+                                        // Restaurar original preso à faixa
+                                        // atual da placa.
+                                        Some(mw.clamp(min_mw, max_mw))
+                                    }
+                                    (Some(pct), None) => prender_faixa(
+                                        pct,
+                                        Some(faixa_pct),
+                                    )
+                                    .map(|alvo_pct| {
+                                        ((padrao as f64 * alvo_pct as f64 / 100.0)
+                                            .round()
+                                            as u32)
+                                            .clamp(min_mw, max_mw)
+                                    }),
+                                    _ => None,
+                                };
+                            match alvo_mw {
+                                None => linhas.push(LinhaResultado::erro(
+                                    "Power limit",
+                                    pedido,
+                                    "faixa de power limit inválida — nada escrito"
+                                        .into(),
+                                )),
+                                Some(alvo_mw) => {
+                                    let original_guardado =
+                                        originais.power_mw.is_some();
+                                    if !original_guardado && atual.is_none() {
+                                        linhas.push(LinhaResultado::erro(
+                                            "Power limit",
+                                            pedido,
+                                            "não li o power atual para guardar o original — nada escrito"
+                                                .into(),
+                                        ));
+                                    } else {
+                                        if !original_guardado {
+                                            originais.power_mw = atual;
+                                        }
+                                        *aplicado = true;
+                                        let pedido = format!(
+                                            "power limit {}% ({:.0} W)",
+                                            (alvo_mw as f64 / padrao as f64 * 100.0)
+                                                .round() as i32,
+                                            alvo_mw as f64 / 1000.0
+                                        );
+                                        match nvml.escrever_u32(
+                                            "nvmlDeviceSetPowerManagementLimit",
+                                            alvo_mw,
+                                        ) {
+                                            Ok(()) => match nvml.ler_u32(
+                                                "nvmlDeviceGetPowerManagementLimit",
+                                            ) {
+                                                Some(relido)
+                                                    if relido.abs_diff(alvo_mw)
+                                                        <= (padrao / 100).max(1000) =>
+                                                {
+                                                    if modo != ModoAplicar::Aplicar {
+                                                        originais.power_mw =
+                                                            None;
+                                                    }
+                                                    linhas.push(LinhaResultado::ok(
+                                                        "Power limit",
+                                                        pedido,
+                                                        format!(
+                                                            "{}% ({:.0} W, relido)",
+                                                            (relido as f64
+                                                                / padrao as f64
+                                                                * 100.0)
+                                                                .round()
+                                                                as i32,
+                                                            relido as f64 / 1000.0
+                                                        ),
+                                                    ));
+                                                }
+                                                Some(relido) => linhas.push(
+                                                    LinhaResultado::erro(
+                                                        "Power limit",
+                                                        pedido,
+                                                        format!(
+                                                            "leitura de volta divergiu: {:.0} W",
+                                                            relido as f64 / 1000.0
+                                                        ),
+                                                    ),
+                                                ),
+                                                None => linhas.push(
+                                                    LinhaResultado::erro(
+                                                        "Power limit",
+                                                        pedido,
+                                                        "escrito, mas a leitura de volta falhou"
+                                                            .into(),
+                                                    ),
+                                                ),
+                                            },
+                                            Err(e) => linhas.push(
+                                                LinhaResultado::erro(
+                                                    "Power limit",
+                                                    pedido,
+                                                    e,
+                                                ),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if modo == ModoAplicar::Reset && temp_pedido.is_none() {
+                linhas.push(LinhaResultado::ok(
+                    "Temp limit",
+                    "restaurar original".into(),
+                    "não foi mexido nesta sessão — nada a restaurar".into(),
+                ));
+            } else if let Some(temp) = temp_pedido {
+                let pedido = format!("temp limit {temp} °C");
+                if let Some(motivo) = &desabilitada {
+                    linhas.push(LinhaResultado::erro(
+                        "Temp limit",
+                        pedido,
+                        motivo.clone(),
+                    ));
+                } else if nvml.is_none() {
+                    linhas.push(LinhaResultado::erro(
+                        "Temp limit",
+                        pedido,
+                        "NVML indisponível — temp limit não escrito".into(),
+                    ));
+                } else if let Some(nvml) = nvml.as_ref() {
+                    match prender_faixa(temp, nvml.temp_faixa()) {
+                        None => linhas.push(LinhaResultado::erro(
+                            "Temp limit",
+                            pedido,
+                            "driver não expôs faixa do temp limit — controle desabilitado, nada escrito"
+                                .into(),
+                        )),
+                        Some(alvo) => {
+                            let original_guardado =
+                                originais.temp_limit_c.is_some();
+                            let atual = nvml.temp_limiar(5);
+                            if !original_guardado && atual.is_none() {
+                                linhas.push(LinhaResultado::erro(
+                                    "Temp limit",
+                                    pedido,
+                                    "não li o temp limit atual para guardar o original — nada escrito"
+                                        .into(),
+                                ));
+                            } else {
+                                if !original_guardado {
+                                    originais.temp_limit_c = atual;
+                                }
+                                *aplicado = true;
+                                match nvml.escrever_temp_limiar(alvo) {
+                                    Ok(()) => match nvml.temp_limiar(5) {
+                                        Some(relido) if (relido - alvo).abs() <= 1 => {
+                                            if modo != ModoAplicar::Aplicar {
+                                                originais.temp_limit_c = None;
+                                            }
+                                            linhas.push(LinhaResultado::ok(
+                                                "Temp limit",
+                                                format!("temp limit {alvo} °C"),
+                                                format!("{relido} °C (relido)"),
+                                            ));
+                                        }
+                                        Some(relido) => linhas.push(
+                                            LinhaResultado::erro(
+                                                "Temp limit",
+                                                format!("temp limit {alvo} °C"),
+                                                format!(
+                                                    "leitura de volta divergiu: {relido} °C"
+                                                ),
+                                            ),
+                                        ),
+                                        None => linhas.push(LinhaResultado::erro(
+                                            "Temp limit",
+                                            format!("temp limit {alvo} °C"),
+                                            "escrito, mas a leitura de volta falhou"
+                                                .into(),
+                                        )),
+                                    },
+                                    Err(e) => linhas.push(LinhaResultado::erro(
+                                        "Temp limit",
+                                        format!("temp limit {alvo} °C"),
+                                        e,
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // 3) Fan da GPU: curva > manual fixo > automático.
-            interno.curva_fan = perfil.curva_fan.clone();
-            interno.ultimo_pct_fan = None;
-            if let Some(nvapi) = &interno.nvapi {
-                if !perfil.curva_fan.is_empty() {
-                    let temp = interno
-                        .nvml
-                        .as_ref()
-                        .and_then(|n| n.temp_c())
-                        .unwrap_or(60.0);
-                    let pct = pct_fan_para_temp(&perfil.curva_fan, temp) as u32;
-                    let pedido = format!(
-                        "curva de fan ativa (agora {pct}% a {temp:.0} °C)"
-                    );
-                    match escrever_fans(nvapi, Some(pct)) {
-                        Ok(fans) => {
-                            interno.ultimo_pct_fan = Some(pct);
-                            interno.aplicado = true;
-                            let aceito = fans
+            #[derive(Clone, Copy, PartialEq)]
+            enum DesejoFan {
+                Automatico,
+                Curva,
+                Manual(i32),
+                RestaurarManual(u32),
+                Pular,
+            }
+            let desejo = match modo {
+                ModoAplicar::Aplicar => {
+                    if !perfil.curva_fan.is_empty() {
+                        DesejoFan::Curva
+                    } else if let Some(manual) = perfil.fan_manual_pct {
+                        DesejoFan::Manual(manual)
+                    } else {
+                        DesejoFan::Automatico
+                    }
+                }
+                ModoAplicar::Reset => match originais.fan {
+                    Some(Some(pct)) => DesejoFan::RestaurarManual(pct),
+                    _ => DesejoFan::Automatico,
+                },
+                ModoAplicar::Fechar => match originais.fan {
+                    Some(Some(pct)) => DesejoFan::RestaurarManual(pct),
+                    _ if *modo_fan != ModoFan::Automatico => {
+                        DesejoFan::Automatico
+                    }
+                    _ => DesejoFan::Pular,
+                },
+            };
+            if desejo != DesejoFan::Pular {
+                let pedido_fan = match desejo {
+                    DesejoFan::Automatico => "automático".to_string(),
+                    DesejoFan::Curva => "curva de fan".to_string(),
+                    DesejoFan::Manual(pct) => format!("fan manual {pct}%"),
+                    DesejoFan::RestaurarManual(pct) => {
+                        format!("restaurar fan manual original {pct}%")
+                    }
+                    DesejoFan::Pular => unreachable!(),
+                };
+                if let Some(motivo) = &desabilitada {
+                    linhas.push(LinhaResultado::erro(
+                        "Fan GPU",
+                        pedido_fan,
+                        motivo.clone(),
+                    ));
+                } else if nvapi.is_none() {
+                    // Subsistema ausente: linha de erro visível e
+                    // curva/manual NÃO gravados como ativos.
+                    *modo_fan = ModoFan::Automatico;
+                    *ultimo_pct_fan = None;
+                    linhas.push(LinhaResultado::erro(
+                        "Fan GPU",
+                        pedido_fan,
+                        "NVAPI indisponível — fan não escrito e curva não gravada como ativa"
+                            .into(),
+                    ));
+                } else if let Some(nvapi) = nvapi.as_ref() {
+                    // Guardar o estado original do fan ao primeiro
+                    // aplicar (leitura; automático não depende dela).
+                    if modo == ModoAplicar::Aplicar
+                        && originais.fan.is_none()
+                    {
+                        if let Ok(fans) = ler_fans(nvapi) {
+                            let niveis: Vec<Option<u32>> = fans
                                 .iter()
                                 .map(|f| {
-                                    format!(
-                                        "fan {}: {}%{}",
-                                        f.id,
-                                        f.nivel_pct
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_else(|| "sem leitura".into()),
-                                        if f.manual { " manual" } else { "" }
-                                    )
+                                    if f.manual {
+                                        f.nivel_controle_pct
+                                    } else {
+                                        None
+                                    }
                                 })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            linhas.push(LinhaResultado::ok("Fan GPU", pedido, aceito));
-                        }
-                        Err(e) => {
-                            interno.curva_fan.clear();
-                            linhas.push(LinhaResultado::erro("Fan GPU", pedido, e));
+                                .collect();
+                            originais.fan = Some(
+                                if !niveis.is_empty()
+                                    && niveis.iter().all(|n| n.is_some())
+                                    && niveis.iter().all(|n| *n == niveis[0])
+                                {
+                                    niveis[0]
+                                } else {
+                                    None
+                                },
+                            );
                         }
                     }
-                } else if let Some(manual) = perfil.fan_manual_pct {
-                    let pedido = format!("fan manual {manual}%");
-                    match escrever_fans(nvapi, Some(manual as u32)) {
-                        Ok(fans) => {
-                            interno.aplicado = true;
-                            let aceito = fans
-                                .iter()
-                                .map(|f| {
-                                    format!(
-                                        "fan {}: {}%{}",
-                                        f.id,
-                                        f.nivel_pct
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_else(|| "sem leitura".into()),
-                                        if f.manual { " manual" } else { "" }
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            linhas.push(LinhaResultado::ok("Fan GPU", pedido, aceito));
+                    match desejo {
+                        DesejoFan::Automatico => {
+                            // Escreve auto direto, sem depender de
+                            // leitura prévia de modo/nível.
+                            if modo != ModoAplicar::Fechar {
+                                *aplicado = true;
+                            }
+                            match escrever_fans(nvapi, None) {
+                                Ok(fans) => {
+                                    *modo_fan = ModoFan::Automatico;
+                                    *ultimo_pct_fan = None;
+                                    *falhas_tick = 0;
+                                    *aviso_fan = None;
+                                    if modo != ModoAplicar::Aplicar {
+                                        originais.fan = None;
+                                    }
+                                    linhas.push(LinhaResultado::ok(
+                                        "Fan GPU",
+                                        pedido_fan,
+                                        format!(
+                                            "automático relido ({})",
+                                            descrever_fans(&fans)
+                                        ),
+                                    ));
+                                }
+                                Err(e) => {
+                                    *modo_fan = ModoFan::AutomaticoPendente;
+                                    *ultimo_pct_fan = None;
+                                    *aviso_fan = Some(format!(
+                                        "fan GPU: voltar ao automático falhou ({e}); tentando de novo a cada tick"
+                                    ));
+                                    linhas.push(LinhaResultado::erro(
+                                        "Fan GPU",
+                                        pedido_fan,
+                                        e,
+                                    ));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            linhas.push(LinhaResultado::erro("Fan GPU", pedido, e))
+                        DesejoFan::Curva
+                        | DesejoFan::Manual(_)
+                        | DesejoFan::RestaurarManual(_) => {
+                            let temp = nvml
+                                .as_ref()
+                                .and_then(|n| n.temp_c());
+                            let faixa = ler_fans(nvapi)
+                                .ok()
+                                .and_then(|fans| faixa_fan_agregada(&fans));
+                            let prerequisito: Result<(f64, (i32, i32)), String> =
+                                match (temp, faixa) {
+                                    (None, _) => Err(
+                                        "sem leitura de temperatura — curva/manual de fan não aplicado (failsafe ficaria cego)"
+                                            .into(),
+                                    ),
+                                    (Some(_), None) => Err(
+                                        "fans sem faixa min/max lida — manual/curva desabilitados, nada escrito"
+                                            .into(),
+                                    ),
+                                    (Some(t), Some(f)) => Ok((t, f)),
+                                };
+                            match prerequisito {
+                                Err(e) => {
+                                    // Não grava curva/manual como ativo.
+                                    // Se havia modo nosso ativo, volta
+                                    // ao automático (seguro).
+                                    let mut nota = String::new();
+                                    if *modo_fan != ModoFan::Automatico {
+                                        match escrever_fans(nvapi, None) {
+                                            Ok(_) => {
+                                                *modo_fan =
+                                                    ModoFan::Automatico;
+                                                *ultimo_pct_fan = None;
+                                                nota = "; fan voltou ao automático"
+                                                    .into();
+                                            }
+                                            Err(e2) => {
+                                                *modo_fan =
+                                                    ModoFan::AutomaticoPendente;
+                                                *ultimo_pct_fan = None;
+                                                nota = format!(
+                                                    "; voltar ao automático falhou ({e2}), tick continua tentando"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    linhas.push(LinhaResultado::erro(
+                                        "Fan GPU",
+                                        pedido_fan,
+                                        format!("{e}{nota}"),
+                                    ));
+                                }
+                                Ok((temp, faixa)) => {
+                                    let abaixo = perfil.fan_abaixo_do_piso
+                                        || matches!(
+                                            desejo,
+                                            DesejoFan::RestaurarManual(_)
+                                        );
+                                    let piso = piso_fan_efetivo(faixa, abaixo);
+                                    if piso > faixa.1 {
+                                        linhas.push(LinhaResultado::erro(
+                                            "Fan GPU",
+                                            pedido_fan,
+                                            format!(
+                                                "piso do fan {piso}% acima do máximo da placa {}% — nada escrito",
+                                                faixa.1
+                                            ),
+                                        ));
+                                    } else {
+                                        // Modo e nível inicial (failsafe
+                                        // já na primeira escrita).
+                                        let (modo_novo, pct_inicial, pedido) =
+                                            match desejo {
+                                                DesejoFan::Curva => {
+                                                    match validar_curva_fan(
+                                                        &perfil.curva_fan,
+                                                        piso,
+                                                        faixa.1,
+                                                    ) {
+                                                        Ok(curva) => {
+                                                            let pct = if temp
+                                                                >= FAN_FAILSAFE_TEMP_C
+                                                            {
+                                                                100
+                                                            } else {
+                                                                pct_fan_para_temp(
+                                                                    &curva, temp,
+                                                                )
+                                                                .max(piso)
+                                                            };
+                                                            (
+                                                                ModoFan::Curva {
+                                                                    curva,
+                                                                    piso_pct: piso,
+                                                                },
+                                                                pct,
+                                                                format!(
+                                                                    "curva de fan ativa (agora {pct}% a {temp:.0} °C)"
+                                                                ),
+                                                            )
+                                                        }
+                                                        Err(e) => {
+                                                            linhas.push(
+                                                                LinhaResultado::erro(
+                                                                    "Fan GPU",
+                                                                    pedido_fan.clone(),
+                                                                    e,
+                                                                ),
+                                                            );
+                                                            // Sai do bloco sem
+                                                            // gravar modo.
+                                                            (
+                                                                ModoFan::Automatico,
+                                                                -1,
+                                                                String::new(),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                DesejoFan::Manual(_)
+                                                | DesejoFan::RestaurarManual(
+                                                    _,
+                                                ) => {
+                                                    let pct_pedido = match desejo {
+                                                        DesejoFan::Manual(p) => p,
+                                                        DesejoFan::RestaurarManual(
+                                                            p,
+                                                        ) => p as i32,
+                                                        _ => unreachable!(),
+                                                    };
+                                                    let pct = pct_pedido
+                                                        .clamp(piso, faixa.1);
+                                                    let inicial = if temp
+                                                        >= FAN_FAILSAFE_TEMP_C
+                                                    {
+                                                        100
+                                                    } else {
+                                                        pct
+                                                    };
+                                                    (
+                                                        ModoFan::Manual {
+                                                            pct,
+                                                            piso_pct: piso,
+                                                        },
+                                                        inicial,
+                                                        format!(
+                                                            "fan manual {pct}%{}",
+                                                            if inicial != pct {
+                                                                " (failsafe: 100% agora)"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        ),
+                                                    )
+                                                }
+                                                _ => unreachable!(),
+                                            };
+                                        if pct_inicial >= 0 {
+                                            if modo != ModoAplicar::Fechar {
+                                                *aplicado = true;
+                                            }
+                                            match escrever_fans(
+                                                nvapi,
+                                                Some(pct_inicial as u32),
+                                            ) {
+                                                Ok(fans) => {
+                                                    *modo_fan = modo_novo;
+                                                    *ultimo_pct_fan =
+                                                        Some(pct_inicial as u32);
+                                                    *falhas_tick = 0;
+                                                    *proxima_tentativa_tick = 0;
+                                                    *aviso_fan = None;
+                                                    if modo
+                                                        != ModoAplicar::Aplicar
+                                                    {
+                                                        originais.fan =
+                                                            None;
+                                                    }
+                                                    linhas.push(
+                                                        LinhaResultado::ok(
+                                                            "Fan GPU",
+                                                            pedido,
+                                                            descrever_fans(&fans),
+                                                        ),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    // Escrita parcial pode ter
+                                                    // deixado fan manual: tenta
+                                                    // automático já, e o tick
+                                                    // continua se falhar.
+                                                    let nota =
+                                                        match escrever_fans(
+                                                            nvapi, None,
+                                                        ) {
+                                                            Ok(_) => {
+                                                                *modo_fan =
+                                                                    ModoFan::Automatico;
+                                                                "; fan voltou ao automático"
+                                                                    .to_string()
+                                                            }
+                                                            Err(e2) => {
+                                                                *modo_fan =
+                                                                    ModoFan::AutomaticoPendente;
+                                                                *aviso_fan =
+                                                                    Some(format!(
+                                                                        "fan GPU: escrita falhou e voltar ao automático também ({e2}); tentando de novo a cada tick"
+                                                                    ));
+                                                                format!(
+                                                                    "; voltar ao automático falhou ({e2}), tick continua tentando"
+                                                                )
+                                                            }
+                                                        };
+                                                    *ultimo_pct_fan = None;
+                                                    linhas.push(
+                                                        LinhaResultado::erro(
+                                                            "Fan GPU",
+                                                            pedido,
+                                                            format!("{e}{nota}"),
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
-                } else {
-                    // Automático: só escreve se algum fan estiver manual.
-                    let algum_manual = ler_fans(nvapi)
-                        .map(|fans| fans.iter().any(|f| f.manual))
-                        .unwrap_or(false);
-                    if algum_manual {
-                        match escrever_fans(nvapi, None) {
-                            Ok(_) => linhas.push(LinhaResultado::ok(
-                                "Fan GPU",
-                                "automático".into(),
-                                "automático (relido)".into(),
-                            )),
-                            Err(e) => linhas.push(LinhaResultado::erro(
-                                "Fan GPU",
-                                "automático".into(),
-                                e,
-                            )),
-                        }
+                        DesejoFan::Pular => unreachable!(),
                     }
                 }
             }
 
-            for linha in &linhas {
+            let resultado = ResultadoAplicar::novo(linhas);
+            if modo == ModoAplicar::Reset {
+                if resultado.tudo_ok {
+                    *aplicado = false;
+                    *originais = Originais::default();
+                    if *modo_fan != ModoFan::AutomaticoPendente {
+                        *modo_fan = ModoFan::Automatico;
+                    }
+                } else {
+                    // Reset parcial: continua marcado para o
+                    // fechar tentar restaurar o resto.
+                    *aplicado = true;
+                }
+            }
+            for linha in &resultado.linhas {
                 crate::log(&format!(
                     "tuning {}: pedido={} aceito={:?} erro={:?}",
                     linha.funcao, linha.pedido, linha.aceito, linha.erro
                 ));
             }
-            ResultadoAplicar { linhas }
+            resultado
         }
 
-        pub fn reset(&self) -> ResultadoAplicar {
-            self.aplicar(&PerfilTuning::padrao("padrão da placa"))
-        }
-
-        /// Tick de 1 s: enforça a curva de fan (com failsafe).
+        /// Tick de 1 s: enforça curva/manual de fan com failsafe.
+        /// Sem leitura volta ao automático; erro de escrita tem
+        /// retry com backoff curto mantendo o modo; persistindo,
+        /// volta ao automático e avisa. Nunca apaga a curva
+        /// desistindo com o fan em manual baixo.
         pub fn tick_fan(&self) {
-            let mut interno = self.travar();
-            if interno.curva_fan.is_empty() {
+            let mut guard = self.travar();
+            let Interno {
+                nvapi,
+                nvml,
+                modo_fan,
+                ultimo_pct_fan,
+                falhas_tick,
+                proxima_tentativa_tick,
+                tick_contador,
+                aviso_fan,
+                ..
+            } = &mut *guard;
+            *tick_contador += 1;
+            let tick = *tick_contador;
+            if *modo_fan == ModoFan::Automatico
+                || tick < *proxima_tentativa_tick
+            {
                 return;
             }
-            let Some(temp) = interno.nvml.as_ref().and_then(|n| n.temp_c()) else {
+            let Some(nvapi) = nvapi.as_ref() else {
+                // Sem NVAPI não há como enforçar: desativa o modo
+                // com aviso (não finge curva ativa).
+                *modo_fan = ModoFan::Automatico;
+                *ultimo_pct_fan = None;
+                *aviso_fan = Some(
+                    "fan GPU: NVAPI indisponível, curva/manual desativados".into(),
+                );
+                crate::log("tuning fan GPU: NVAPI indisponível, modo desativado");
                 return;
             };
-            let pct = pct_fan_para_temp(&interno.curva_fan, temp) as u32;
-            if interno.ultimo_pct_fan == Some(pct) {
-                return;
-            }
-            if let Some(nvapi) = &interno.nvapi {
-                match escrever_fans(nvapi, Some(pct)) {
-                    Ok(_) => {
-                        interno.ultimo_pct_fan = Some(pct);
-                        if temp >= 95.0 {
-                            crate::log(
-                                "tuning fan GPU: failsafe 95 °C, fan em 100%",
-                            );
+            let temp = nvml.as_ref().and_then(|n| n.temp_c());
+            let modo_atual = modo_fan.clone();
+            let alvo = alvo_fan_tick(&modo_atual, temp);
+            let nivel: Option<u32> = match alvo {
+                AlvoFan::Nada => return,
+                AlvoFan::Automatico => None,
+                AlvoFan::Pct(pct) => {
+                    if *ultimo_pct_fan == Some(pct as u32)
+                        && *falhas_tick == 0
+                    {
+                        return;
+                    }
+                    Some(pct as u32)
+                }
+            };
+            match escrever_fans(nvapi, nivel) {
+                Ok(_) => {
+                    *falhas_tick = 0;
+                    *proxima_tentativa_tick = 0;
+                    match nivel {
+                        Some(pct) => {
+                            *ultimo_pct_fan = Some(pct);
+                            if temp.map(|t| t >= FAN_FAILSAFE_TEMP_C).unwrap_or(false)
+                            {
+                                crate::log(
+                                    "tuning fan GPU: failsafe 95 °C, fan em 100%",
+                                );
+                            }
+                        }
+                        None => {
+                            *ultimo_pct_fan = None;
+                            let motivo = if temp.is_none()
+                                && modo_atual != ModoFan::AutomaticoPendente
+                            {
+                                "sem leitura de temperatura — curva/manual desativados, fan no automático (reaplique quando a leitura voltar)"
+                            } else {
+                                "fan voltou ao automático"
+                            };
+                            *modo_fan = ModoFan::Automatico;
+                            *aviso_fan = Some(format!("fan GPU: {motivo}"));
+                            crate::log(&format!("tuning fan GPU: {motivo}"));
                         }
                     }
-                    Err(e) => {
-                        crate::log(&format!("tuning fan GPU: {e}"));
-                        interno.curva_fan.clear();
+                }
+                Err(e) => {
+                    *falhas_tick += 1;
+                    *ultimo_pct_fan = None;
+                    let falhas = *falhas_tick;
+                    *proxima_tentativa_tick = tick + backoff_tick(falhas);
+                    crate::log(&format!(
+                        "tuning fan GPU: escrita falhou ({falhas}x): {e}"
+                    ));
+                    if falhas >= FAN_TICK_MAX_FALHAS
+                        && modo_atual != ModoFan::AutomaticoPendente
+                    {
+                        // Persistiu: abandona curva/manual e tenta
+                        // automático já; se falhar, o tick continua
+                        // tentando o automático com backoff.
+                        *aviso_fan = Some(format!(
+                            "fan GPU: escrita falhou {falhas}x ({e}); voltando ao automático"
+                        ));
+                        match escrever_fans(nvapi, None) {
+                            Ok(_) => {
+                                *modo_fan = ModoFan::Automatico;
+                                *falhas_tick = 0;
+                                *proxima_tentativa_tick = 0;
+                                crate::log(
+                                    "tuning fan GPU: voltou ao automático após falhas persistentes",
+                                );
+                            }
+                            Err(e2) => {
+                                *modo_fan = ModoFan::AutomaticoPendente;
+                                *aviso_fan = Some(format!(
+                                    "fan GPU: escrita falhou {falhas}x e voltar ao automático também ({e2}); tentando de novo a cada tick"
+                                ));
+                                crate::log(&format!(
+                                    "tuning fan GPU: voltar ao automático falhou: {e2}"
+                                ));
+                            }
+                        }
+                    } else if modo_atual == ModoFan::AutomaticoPendente {
+                        *aviso_fan = Some(format!(
+                            "fan GPU: voltar ao automático segue falhando ({e}); tentando de novo a cada tick"
+                        ));
                     }
                 }
             }
         }
 
-        /// Fechar o programa: volta tudo ao padrão (se algo foi
-        /// aplicado nesta sessão). Melhor esforço, com log.
+        /// Fechar o programa: restaura só o que esta sessão
+        /// mexeu (originais guardados + fan ao automático/original).
+        /// Melhor esforço, com log de cada falha.
         pub fn restaurar_ao_fechar(&self) {
-            let aplicado = self.travar().aplicado;
-            if !aplicado {
+            let (aplicado, modo_fan) = {
+                let interno = self.travar();
+                (interno.aplicado, interno.modo_fan.clone())
+            };
+            if !aplicado && modo_fan == ModoFan::Automatico {
                 return;
             }
-            crate::log("tuning: restaurando padrão da placa ao fechar");
-            let resultado = self.reset();
+            crate::log("tuning: restaurando o que foi mexido ao fechar");
+            let resultado = self.aplicar_modo(
+                &PerfilTuning::padrao("padrão da placa"),
+                ModoAplicar::Fechar,
+            );
             for linha in &resultado.linhas {
                 if let Some(erro) = &linha.erro {
                     crate::log(&format!(
@@ -1613,22 +3299,39 @@ mod testes {
             .collect()
     }
 
+    fn fan(id: u32, min: Option<u32>, max: Option<u32>) -> FanGpu {
+        FanGpu {
+            id,
+            rpm: Some(1000),
+            nivel_pct: Some(40),
+            nivel_controle_pct: Some(40),
+            min_pct: min,
+            max_pct: max,
+            manual: true,
+        }
+    }
+
     #[test]
-    fn curva_prende_e_arredonda() {
+    fn curva_prende_e_arredonda_sem_furar_teto() {
         let curva = curva_exemplo();
         let resultado = validar_curva(
             &curva,
             &[PontoEditado { indice: 5, alvo_mhz: 99999 }],
         )
         .unwrap();
-        // Teto: base 2250 + 1000, passo de 15.
-        assert_eq!(resultado[0].alvo_mhz, 3255);
+        // Teto: base 2250 + 1000 = 3250; passo de 15 sem furar
+        // o teto desce para 3240 (antes arredondava para 3255).
+        assert_eq!(resultado[0].alvo_mhz, 3240);
+        assert!(resultado[0].alvo_mhz <= 3250);
         let resultado = validar_curva(
             &curva,
             &[PontoEditado { indice: 5, alvo_mhz: 2707 }],
         )
         .unwrap();
         assert_eq!(resultado[0].alvo_mhz, 2700);
+        assert_eq!(arredondar_dentro(3250, 1250, 3250), Some(3240));
+        assert_eq!(arredondar_dentro(1001, 1001, 1002), None);
+        assert_eq!(arredondar_dentro(50, 100, 90), None);
     }
 
     #[test]
@@ -1664,6 +3367,48 @@ mod testes {
     }
 
     #[test]
+    fn lock_sobrevive_ao_core_offset_e_ao_clamp() {
+        // Lock alto: o clamp por ponto cortaria os primeiros
+        // pontos do lock em alturas diferentes se o core offset
+        // fosse somado depois da validação. O final escrito tem
+        // que continuar achatado e monotônico.
+        let curva = curva_exemplo();
+        let editados = achatar_a_partir_de(&curva, 6, 3300).unwrap();
+        let finais = offsets_finais(&curva, &editados, 250).unwrap();
+        let finais_lock: Vec<i32> = finais
+            .finais
+            .iter()
+            .filter(|(indice, _)| *indice >= 6)
+            .map(|(_, freq)| *freq)
+            .collect();
+        assert!(
+            finais_lock.windows(2).all(|par| par[0] == par[1]),
+            "lock não achatou no final: {finais_lock:?}"
+        );
+        assert!(finais
+            .finais
+            .windows(2)
+            .all(|par| par[1].1 >= par[0].1));
+        assert!(finais
+            .offsets
+            .iter()
+            .all(|(_, offset)| offset.abs() <= OFFSET_MAX_MHZ));
+    }
+
+    #[test]
+    fn core_offset_preso_ao_teto_conservador() {
+        let curva = curva_exemplo();
+        let finais = offsets_finais(&curva, &[], 1000).unwrap();
+        assert_eq!(finais.core_aplicado_mhz, CORE_OFFSET_MAX_MHZ);
+        let finais = offsets_finais(&curva, &[], -1000).unwrap();
+        assert_eq!(finais.core_aplicado_mhz, CORE_OFFSET_MIN_MHZ);
+        // Sem edição, final = base + core arredondado ao passo.
+        let finais = offsets_finais(&curva, &[], 100).unwrap();
+        assert_eq!(finais.finais[0], (0, 1605));
+        assert_eq!(finais.offsets[0], (0, 105));
+    }
+
+    #[test]
     fn fan_curva_monotonica_e_failsafe() {
         let curva = validar_curva_fan(
             &[
@@ -1681,6 +3426,142 @@ mod testes {
         assert_eq!(pct_fan_para_temp(&curva_fan_padrao(), 20.0), 30);
         let meio = pct_fan_para_temp(&curva_fan_padrao(), 70.0);
         assert!((55..=70).contains(&meio));
+        // Faixa inválida recusa em vez de inventar 0..100.
+        assert!(validar_curva_fan(&curva_fan_padrao(), 80, 30).is_err());
+    }
+
+    #[test]
+    fn tick_sem_temperatura_volta_ao_automatico() {
+        let curva = ModoFan::Curva {
+            curva: curva_fan_padrao(),
+            piso_pct: FAN_PISO_PCT,
+        };
+        assert_eq!(alvo_fan_tick(&curva, None), AlvoFan::Automatico);
+        let manual = ModoFan::Manual { pct: 30, piso_pct: FAN_PISO_PCT };
+        assert_eq!(alvo_fan_tick(&manual, None), AlvoFan::Automatico);
+        assert_eq!(alvo_fan_tick(&manual, Some(f64::NAN)), AlvoFan::Automatico);
+        assert_eq!(
+            alvo_fan_tick(&ModoFan::AutomaticoPendente, Some(50.0)),
+            AlvoFan::Automatico
+        );
+        assert_eq!(alvo_fan_tick(&ModoFan::Automatico, None), AlvoFan::Nada);
+    }
+
+    #[test]
+    fn tick_emergencia_e_failsafe_no_manual() {
+        let manual = ModoFan::Manual { pct: 30, piso_pct: FAN_PISO_PCT };
+        assert_eq!(alvo_fan_tick(&manual, Some(94.0)), AlvoFan::Pct(30));
+        assert_eq!(alvo_fan_tick(&manual, Some(95.0)), AlvoFan::Pct(100));
+        // Acima de 120 °C é emergência 100%, não "sem leitura".
+        assert_eq!(temp_de_leitura(125), Some(125.0));
+        assert_eq!(alvo_fan_tick(&manual, temp_de_leitura(125)), AlvoFan::Pct(100));
+        assert_eq!(temp_de_leitura(201), None);
+        let curva = ModoFan::Curva {
+            curva: curva_fan_padrao(),
+            piso_pct: FAN_PISO_PCT,
+        };
+        assert_eq!(alvo_fan_tick(&curva, temp_de_leitura(150)), AlvoFan::Pct(100));
+    }
+
+    #[test]
+    fn tick_respeita_piso_e_backoff() {
+        let manual = ModoFan::Manual { pct: 0, piso_pct: FAN_PISO_PCT };
+        assert_eq!(alvo_fan_tick(&manual, Some(50.0)), AlvoFan::Pct(20));
+        assert_eq!(backoff_tick(1), 1);
+        assert_eq!(backoff_tick(2), 2);
+        assert_eq!(backoff_tick(3), 4);
+        assert_eq!(backoff_tick(4), 8);
+        assert_eq!(backoff_tick(99), 8);
+    }
+
+    #[test]
+    fn faixa_desconhecida_desabilita() {
+        assert_eq!(prender_faixa(120, Some((50, 110))), Some(110));
+        assert_eq!(prender_faixa(40, Some((50, 110))), Some(50));
+        // Sem faixa lida: None (recusa), nunca o valor como veio.
+        assert_eq!(prender_faixa(4000, None), None);
+        assert_eq!(prender_faixa(90, Some((110, 50))), None);
+        assert_eq!(
+            faixa_efetiva(Some((-1000, 2000)), MEM_OFFSET_LIMITES_MHZ),
+            Some((-1000, 2000))
+        );
+        assert_eq!(faixa_efetiva(None, MEM_OFFSET_LIMITES_MHZ), None);
+        // Faixa lida fora dos limites duros: lixo, desabilita.
+        assert_eq!(
+            faixa_efetiva(Some((5000, 9000)), MEM_OFFSET_LIMITES_MHZ),
+            None
+        );
+        assert_eq!(
+            faixa_efetiva(Some((50, 150)), POWER_LIMIT_LIMITES_PCT),
+            Some((50, 150))
+        );
+    }
+
+    #[test]
+    fn faixa_fan_agregada_e_piso() {
+        let fans = vec![fan(0, Some(30), Some(100)), fan(1, Some(25), Some(90))];
+        assert_eq!(faixa_fan_agregada(&fans), Some((30, 90)));
+        assert_eq!(piso_fan_efetivo((30, 90), false), 30);
+        assert_eq!(piso_fan_efetivo((0, 100), false), FAN_PISO_PCT);
+        assert_eq!(piso_fan_efetivo((0, 100), true), 0);
+        // Um fan sem faixa desabilita manual/curva.
+        let fans = vec![fan(0, Some(30), Some(100)), fan(1, None, None)];
+        assert_eq!(faixa_fan_agregada(&fans), None);
+        assert_eq!(faixa_fan_agregada(&[]), None);
+    }
+
+    #[test]
+    fn casamento_pci_mesma_gpu() {
+        // Multi-GPU: NVAPI [bus1, bus2], NVML na ordem inversa:
+        // casa a primeira da NVAPI com o par dela na NVML.
+        assert_eq!(casar_gpu(&[(1, 0), (2, 0)], &[(2, 0), (1, 0)]), Some((0, 1)));
+        // Primeira da NVAPI sem par na NVML: não troca de GPU.
+        assert_eq!(casar_gpu(&[(1, 0), (2, 0)], &[(2, 0)]), None);
+        // PCI repetido de um lado: ambíguo, não casa.
+        assert_eq!(casar_gpu(&[(1, 0)], &[(1, 0), (1, 0)]), None);
+        assert_eq!(casar_gpu(&[(1, 0)], &[(1, 0)]), Some((0, 0)));
+        // Sem par: não casa.
+        assert_eq!(casar_gpu(&[(1, 0)], &[(2, 0)]), None);
+        assert_eq!(casar_gpu(&[], &[(1, 0)]), None);
+    }
+
+    #[test]
+    fn sanidade_layout_vf() {
+        let curva = curva_exemplo();
+        assert!(sanidade_pontos_vf(&curva, 10).is_ok());
+        // Tensão absurda = layout mudado.
+        let mut lixo = curva.clone();
+        lixo[3].tensao_mv = 99999;
+        assert!(sanidade_pontos_vf(&lixo, 10).is_err());
+        // Base absurda.
+        let mut lixo = curva.clone();
+        lixo[0].base_mhz = 99999;
+        assert!(sanidade_pontos_vf(&lixo, 10).is_err());
+        // Máscara menor que os pontos.
+        assert!(sanidade_pontos_vf(&curva, 3).is_err());
+        // Poucos pontos.
+        assert!(sanidade_pontos_vf(&curva[..2], 2).is_err());
+        // Tensão decrescente com o índice.
+        let mut lixo = curva.clone();
+        lixo[5].tensao_mv = 600;
+        assert!(sanidade_pontos_vf(&lixo, 10).is_err());
+    }
+
+    #[test]
+    fn caminho_dll_so_system32() {
+        assert_eq!(
+            caminho_dll_system32(r"C:\Windows\System32", "nvml.dll").as_deref(),
+            Some(r"C:\Windows\System32\nvml.dll")
+        );
+        assert_eq!(
+            caminho_dll_system32(r"C:\Windows\System32\", "nvapi64.dll").as_deref(),
+            Some(r"C:\Windows\System32\nvapi64.dll")
+        );
+        // Nome com caminho, separador ou vazio: recusa.
+        assert_eq!(caminho_dll_system32(r"C:\Windows\System32", r"..\nvml.dll"), None);
+        assert_eq!(caminho_dll_system32(r"C:\Windows\System32", r"C:\nvml.dll"), None);
+        assert_eq!(caminho_dll_system32("", "nvml.dll"), None);
+        assert_eq!(caminho_dll_system32(r"C:\Windows\System32", "nvml.exe"), None);
     }
 
     #[test]
@@ -1692,6 +3573,7 @@ mod testes {
             power_limit_pct: Some(110),
             temp_limit_c: Some(83),
             fan_manual_pct: None,
+            fan_abaixo_do_piso: false,
             curva_fan: curva_fan_padrao(),
             curva_vf: vec![PontoEditado { indice: 80, alvo_mhz: 2700 }],
         }
@@ -1701,6 +3583,38 @@ mod testes {
         let json = serde_json::to_string(&perfil).unwrap();
         let volta: PerfilTuning = serde_json::from_str(&json).unwrap();
         assert_eq!(volta, perfil);
+        // Perfil antigo sem a marca: padrão seguro (piso vale).
+        let antigo: PerfilTuning =
+            serde_json::from_str(r#"{"nome":"x","fan_manual_pct":0}"#).unwrap();
+        assert!(!antigo.fan_abaixo_do_piso);
+        assert_eq!(antigo.validado().fan_manual_pct, Some(FAN_PISO_PCT));
+    }
+
+    #[test]
+    fn fan_manual_piso_ou_marca_explicita() {
+        let sem_marca = PerfilTuning {
+            fan_manual_pct: Some(0),
+            ..Default::default()
+        }
+        .validado();
+        assert_eq!(sem_marca.fan_manual_pct, Some(FAN_PISO_PCT));
+        let com_marca = PerfilTuning {
+            fan_manual_pct: Some(0),
+            fan_abaixo_do_piso: true,
+            ..Default::default()
+        }
+        .validado();
+        assert_eq!(com_marca.fan_manual_pct, Some(0));
+        // Curva também respeita o piso sem a marca.
+        let curva_baixa = PerfilTuning {
+            curva_fan: vec![
+                PontoFan { temp_c: 30, pct: 0 },
+                PontoFan { temp_c: 80, pct: 80 },
+            ],
+            ..Default::default()
+        }
+        .validado();
+        assert!(curva_baixa.curva_fan.iter().all(|p| p.pct >= FAN_PISO_PCT));
     }
 
     #[test]
@@ -1716,9 +3630,17 @@ mod testes {
     }
 
     #[test]
-    fn prender_faixa_da_placa() {
-        assert_eq!(prender_faixa(120, Some((50, 110))), 110);
-        assert_eq!(prender_faixa(40, Some((50, 110))), 50);
-        assert_eq!(prender_faixa(90, None), 90);
+    fn resultado_tudo_ok_honesto() {
+        let ok = ResultadoAplicar::novo(vec![LinhaResultado::ok(
+            "Fan GPU",
+            "automático".into(),
+            "automático relido".into(),
+        )]);
+        assert!(ok.tudo_ok);
+        let parcial = ResultadoAplicar::novo(vec![
+            LinhaResultado::ok("Memória", "x".into(), "y".into()),
+            LinhaResultado::erro("Fan GPU", "curva".into(), "sem leitura".into()),
+        ]);
+        assert!(!parcial.tudo_ok);
     }
 }

@@ -7,16 +7,17 @@
     <RootNamespace>LastroSensores</RootNamespace>
     <LangVersion>7.3</LangVersion>
     <Deterministic>true</Deterministic>
-    <Version>0.9.0</Version>
-    <AssemblyVersion>0.9.0.0</AssemblyVersion>
-    <FileVersion>0.9.0.0</FileVersion>
+    <Version>0.9.1</Version>
+    <AssemblyVersion>0.9.1.0</AssemblyVersion>
+    <FileVersion>0.9.1.0</FileVersion>
     <Company>Muse</Company>
     <Product>Lastro Rust - Sensores</Product>
-    <Description>Componente de sensores do Lastro Rust (somente leitura, via LibreHardwareMonitorLib)</Description>
+    <Description>Componente de sensores do Lastro Rust (leitura via LibreHardwareMonitorLib; escrita de fans so no clique, com piso/failsafe/restauracao)</Description>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />

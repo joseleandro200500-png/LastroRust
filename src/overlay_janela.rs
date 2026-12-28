@@ -7,7 +7,7 @@
 use lastro_rust::overlay::{atalho_teclas, ConfigOverlay, EstadoOverlay};
 use lastro_rust::sensores::EstadoCompartilhado;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Handle = *mut c_void;
@@ -35,6 +35,9 @@ pub struct OverlayJanela {
     pub visivel_manual: AtomicBool,
     /// Atalho de captura apertado; a coleta consome e alterna.
     pub pedido_captura: AtomicBool,
+    /// Aviso de atalho que não registrou; a coleta consome e mostra
+    /// na página (falha de registro nunca é só log, 0.9.1).
+    pub aviso_atalho: Mutex<Option<String>>,
 }
 
 impl OverlayJanela {
@@ -44,6 +47,7 @@ impl OverlayJanela {
             hardware: Mutex::new(HardwareOverlay::default()),
             visivel_manual: AtomicBool::new(true),
             pedido_captura: AtomicBool::new(false),
+            aviso_atalho: Mutex::new(None),
         })
     }
 }
@@ -53,17 +57,39 @@ static COMPARTILHADO: OnceLock<(
     Arc<Mutex<EstadoCompartilhado>>,
 )> = OnceLock::new();
 
+static INICIADO: AtomicBool = AtomicBool::new(false);
+static JANELA_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Idempotente (0.9.1): chamar de novo com a janela viva não cria
+/// segunda thread/janela nem registra atalho em dobro.
 pub fn iniciar(
     janela: Arc<OverlayJanela>,
     estado: Arc<Mutex<EstadoCompartilhado>>,
 ) {
+    if INICIADO.swap(true, Ordering::SeqCst) {
+        lastro_rust::log("overlay: iniciar chamado com a janela já viva; ignorado");
+        return;
+    }
     let _ = COMPARTILHADO.set((janela, estado));
     let resultado = std::thread::Builder::new()
         .name("overlay-janela".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(laco_janela);
     if let Err(erro) = resultado {
+        INICIADO.store(false, Ordering::SeqCst);
         lastro_rust::log(&format!("falha ao criar thread do overlay: {erro}"));
+    }
+}
+
+/// Desligamento completo (0.9.1): pede o fechamento à thread da
+/// janela, que solta timer/atalhos, destrói a janela e desregistra
+/// a classe. Seguro chamar sem janela viva.
+pub fn parar() {
+    let handle = JANELA_HANDLE.load(Ordering::SeqCst);
+    if handle != 0 {
+        unsafe {
+            PostMessageW(handle as Handle, WM_CLOSE, 0, 0);
+        }
     }
 }
 
@@ -174,6 +200,11 @@ extern "system" {
     fn DispatchMessageW(msg: *const Mensagem) -> isize;
     fn PostQuitMessage(codigo: i32);
     fn IsWindowVisible(janela: Handle) -> i32;
+    fn DestroyWindow(janela: Handle) -> i32;
+    fn KillTimer(janela: Handle, id: usize) -> i32;
+    fn UnregisterClassW(classe: *const u16, instancia: Handle) -> i32;
+    fn PostMessageW(janela: Handle, msg: u32, w: usize, l: isize) -> i32;
+    fn ValidateRect(janela: Handle, ret: *const Retangulo) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -228,6 +259,7 @@ extern "system" {
 }
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
 const WM_TIMER: u32 = 0x0113;
 const WM_HOTKEY: u32 = 0x0312;
@@ -421,7 +453,28 @@ fn texto(dc: Handle, x: i32, y: i32, conteudo: &str) {
 }
 
 fn desenhar(janela: Handle) {
+    // WM_PAINT SEMPRE valida a região (0.9.1): sem BeginPaint/
+    // EndPaint o Windows reposta WM_PAINT sem parar e um núcleo
+    // fica a 100% com o overlay congelado. Mesmo sem dados para
+    // desenhar, a região é validada.
+    let mut pintura = EstruturaPintura {
+        dc: std::ptr::null_mut(),
+        apagar: 0,
+        pintura: Retangulo::default(),
+        restaurar: 0,
+        atualizar: 0,
+        reservado: [0; 32],
+    };
+    let dc_tela = unsafe { BeginPaint(janela, &mut pintura) };
+    if dc_tela.is_null() {
+        unsafe {
+            ValidateRect(janela, std::ptr::null());
+            EndPaint(janela, &pintura);
+        }
+        return;
+    }
     let Some((dados, config)) = montar_dados() else {
+        unsafe { EndPaint(janela, &pintura) };
         return;
     };
     unsafe {
@@ -430,23 +483,12 @@ fn desenhar(janela: Handle) {
         let largura = ret.direita - ret.esquerda;
         let altura = ret.baixo - ret.topo;
         if largura <= 0 || altura <= 0 {
+            EndPaint(janela, &pintura);
             return;
         }
         let dpi = GetDpiForWindow(janela);
         let escala = (if dpi == 0 { 96.0 } else { dpi as f64 } / 96.0)
             * config.escala();
-        let mut pintura = EstruturaPintura {
-            dc: std::ptr::null_mut(),
-            apagar: 0,
-            pintura: Retangulo::default(),
-            restaurar: 0,
-            atualizar: 0,
-            reservado: [0; 32],
-        };
-        let dc_tela = BeginPaint(janela, &mut pintura);
-        if dc_tela.is_null() {
-            return;
-        }
         let dc = CreateCompatibleDC(dc_tela);
         let bitmap = CreateCompatibleBitmap(dc_tela, largura, altura);
         let bitmap_antigo = SelectObject(dc, bitmap);
@@ -575,85 +617,241 @@ extern "system" fn procedimento(
             0
         }
         WM_HOTKEY => {
+            // Atalhos só existem registrados com o overlay ativo
+            // (ver atualizar); aqui só despacha pelo id vigente.
+            let (id_overlay, id_captura) = {
+                let atalhos = travar_atalhos();
+                (
+                    atalhos.overlay.as_ref().map(|a| a.id),
+                    atalhos.captura.as_ref().map(|a| a.id),
+                )
+            };
             if let Some((compartilhado, _)) = COMPARTILHADO.get() {
-                match wparam {
-                    1 => {
-                        let atual =
-                            compartilhado.visivel_manual.load(Ordering::Relaxed);
-                        compartilhado
-                            .visivel_manual
-                            .store(!atual, Ordering::Relaxed);
-                        lastro_rust::log(&format!(
-                            "overlay: atalho mostrar/esconder -> {}",
-                            if atual { "escondido" } else { "visível" }
-                        ));
-                    }
-                    2 => {
-                        compartilhado
-                            .pedido_captura
-                            .store(true, Ordering::Relaxed);
-                    }
-                    _ => {}
+                if Some(wparam as i32) == id_overlay {
+                    let atual =
+                        compartilhado.visivel_manual.load(Ordering::Relaxed);
+                    compartilhado
+                        .visivel_manual
+                        .store(!atual, Ordering::Relaxed);
+                    lastro_rust::log(&format!(
+                        "overlay: atalho mostrar/esconder -> {}",
+                        if atual { "escondido" } else { "visível" }
+                    ));
+                } else if Some(wparam as i32) == id_captura {
+                    compartilhado
+                        .pedido_captura
+                        .store(true, Ordering::Relaxed);
                 }
             }
             0
         }
+        WM_CLOSE => {
+            // Desligamento completo: timer e atalhos soltos antes
+            // de destruir; a classe sai no WM_DESTROY.
+            unsafe {
+                KillTimer(janela, 1);
+            }
+            soltar_atalhos(janela);
+            unsafe {
+                DestroyWindow(janela);
+            }
+            0
+        }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            soltar_atalhos(janela);
+            unsafe {
+                let instancia = GetModuleHandleW(std::ptr::null());
+                UnregisterClassW(largo("LastroRustOverlay").as_ptr(), instancia);
+                PostQuitMessage(0);
+            }
+            JANELA_HANDLE.store(0, Ordering::SeqCst);
+            INICIADO.store(false, Ordering::SeqCst);
             0
         }
         _ => unsafe { DefWindowProcW(janela, mensagem, wparam, lparam) },
     }
 }
 
-static mut ULTIMO_RET: (i32, i32, i32, i32) = (0, 0, 0, 0);
-static mut ATALHOS_REGISTRADOS: Option<(String, String)> = None;
-static mut TICKS: u64 = 0;
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static ULTIMO_RET: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
-fn registrar_atalhos(janela: Handle, config: &ConfigOverlay) {
-    unsafe {
-        let atuais = (config.atalho.clone(), config.atalho_captura.clone());
-        if (*std::ptr::addr_of!(ATALHOS_REGISTRADOS)).as_ref()
-            == Some(&atuais)
-        {
-            return;
-        }
-        UnregisterHotKey(janela, 1);
-        UnregisterHotKey(janela, 2);
-        if let Some((mods, tecla)) = atalho_teclas(&config.atalho) {
-            // MOD_NOREPEAT = 0x4000
-            if RegisterHotKey(janela, 1, mods | 0x4000, tecla) == 0 {
-                lastro_rust::log(&format!(
-                    "overlay: atalho {} não registrou (código {}); \
-                     outro programa pode estar usando",
-                    config.atalho,
-                    GetLastError()
-                ));
-            }
-        }
-        if let Some((mods, tecla)) = atalho_teclas(&config.atalho_captura) {
-            if RegisterHotKey(janela, 2, mods | 0x4000, tecla) == 0 {
-                lastro_rust::log(&format!(
-                    "overlay: atalho de captura {} não registrou \
-                     (código {})",
-                    config.atalho_captura,
-                    GetLastError()
-                ));
-            }
-        }
-        *std::ptr::addr_of_mut!(ATALHOS_REGISTRADOS) = Some(atuais);
+#[derive(Clone)]
+struct AtalhoRegistrado {
+    id: i32,
+    texto: String,
+}
+
+#[derive(Default)]
+struct EstadoAtalhos {
+    overlay: Option<AtalhoRegistrado>,
+    captura: Option<AtalhoRegistrado>,
+    /// Tick (50 ms) da próxima retentativa após falha.
+    proxima_tentativa: u64,
+    /// Aviso já mostrado neste episódio de falha (não repete).
+    avisado: bool,
+}
+
+static ATALHOS: Mutex<EstadoAtalhos> = Mutex::new(EstadoAtalhos {
+    overlay: None,
+    captura: None,
+    proxima_tentativa: 0,
+    avisado: false,
+});
+
+fn travar_atalhos() -> std::sync::MutexGuard<'static, EstadoAtalhos> {
+    match ATALHOS.lock() {
+        Ok(guarda) => guarda,
+        Err(envenenado) => envenenado.into_inner(),
     }
 }
 
-fn atualizar(janela: Handle) {
-    unsafe {
-        TICKS += 1;
+/// Solta os dois atalhos (overlay desligado ou janela fechando):
+/// Ctrl+Shift+C volta a ser do sistema.
+fn soltar_atalhos(janela: Handle) {
+    let mut atalhos = travar_atalhos();
+    let registrados = [atalhos.overlay.take(), atalhos.captura.take()];
+    for registrado in registrados.into_iter().flatten() {
+        unsafe {
+            UnregisterHotKey(janela, registrado.id);
+        }
     }
-    let Some((compartilhado, _)) = COMPARTILHADO.get() else {
+    atalhos.proxima_tentativa = 0;
+    atalhos.avisado = false;
+    if let Some((compartilhado, _)) = COMPARTILHADO.get() {
+        if let Ok(mut aviso) = compartilhado.aviso_atalho.lock() {
+            *aviso = None;
+        }
+    }
+}
+
+/// Garante um atalho registrado com o texto desejado. Trocar
+/// registra o NOVO (id alternado) antes de soltar o antigo: se o
+/// novo falhar (outro programa usando), o antigo continua valendo
+/// e a tentativa se repete a cada ~5 s, com aviso na página.
+fn garantir_um_atalho(
+    janela: Handle,
+    slot: &mut Option<AtalhoRegistrado>,
+    desejado: &str,
+    ids: (i32, i32),
+    rotulo: &str,
+    compartilhado: &OverlayJanela,
+    atalhos: &mut EstadoAtalhos,
+) {
+    if slot
+        .as_ref()
+        .map(|registrado| registrado.texto == desejado)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let tick = TICKS.load(Ordering::Relaxed);
+    if tick < atalhos.proxima_tentativa {
+        return;
+    }
+    let Some((mods, tecla)) = atalho_teclas(desejado) else {
         return;
     };
-    if let Ok(config) = compartilhado.config.lock() {
-        registrar_atalhos(janela, &config.clone());
+    // Id livre: o alternado em relação ao vigente (ou o primeiro).
+    let id_novo = match slot.as_ref() {
+        Some(registrado) if registrado.id == ids.0 => ids.1,
+        _ => ids.0,
+    };
+    // MOD_NOREPEAT = 0x4000
+    let registrou = unsafe { RegisterHotKey(janela, id_novo, mods | 0x4000, tecla) };
+    if registrou != 0 {
+        if let Some(antigo) = slot.replace(AtalhoRegistrado {
+            id: id_novo,
+            texto: desejado.to_string(),
+        }) {
+            unsafe {
+                UnregisterHotKey(janela, antigo.id);
+            }
+        }
+        atalhos.avisado = false;
+        if let Ok(mut aviso) = compartilhado.aviso_atalho.lock() {
+            *aviso = None;
+        }
+        lastro_rust::log(&format!("overlay: atalho {rotulo} {desejado} registrado"));
+    } else {
+        let codigo = unsafe { GetLastError() };
+        lastro_rust::log(&format!(
+            "overlay: atalho {rotulo} {desejado} não registrou (código \
+             {codigo}); outro programa pode estar usando — retento em \
+             ~5 s{}",
+            if slot.is_some() {
+                " e o atalho anterior continua valendo"
+            } else {
+                ""
+            }
+        ));
+        atalhos.proxima_tentativa = tick + 100; // 100 ticks de 50 ms
+        if !atalhos.avisado {
+            atalhos.avisado = true;
+            if let Ok(mut aviso) = compartilhado.aviso_atalho.lock() {
+                *aviso = Some(format!(
+                    "O atalho {rotulo} {desejado} não registrou: outro \
+                     programa já está usando essa combinação. {}Troque o \
+                     atalho na página Overlay ou feche o outro programa; \
+                     continuo tentando a cada poucos segundos.",
+                    if slot.is_some() {
+                        "O atalho anterior continua funcionando. "
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+}
+
+fn garantir_atalhos(
+    janela: Handle,
+    config: &ConfigOverlay,
+    compartilhado: &OverlayJanela,
+) {
+    let mut atalhos = travar_atalhos();
+    // Overlay usa ids 1/3, captura 2/4 (alternados na troca).
+    let mut overlay = atalhos.overlay.clone();
+    garantir_um_atalho(
+        janela,
+        &mut overlay,
+        &config.atalho,
+        (1, 3),
+        "do overlay",
+        compartilhado,
+        &mut atalhos,
+    );
+    atalhos.overlay = overlay;
+    let mut captura = atalhos.captura.clone();
+    garantir_um_atalho(
+        janela,
+        &mut captura,
+        &config.atalho_captura,
+        (2, 4),
+        "de captura",
+        compartilhado,
+        &mut atalhos,
+    );
+    atalhos.captura = captura;
+}
+
+fn atualizar(janela: Handle) {
+    let tick = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some((compartilhado, estado)) = COMPARTILHADO.get() else {
+        return;
+    };
+    // Atalhos globais SÓ com o overlay ativo (0.9.1): desligado,
+    // Ctrl+Shift+C não fica roubado do sistema.
+    let overlay_ativo = estado
+        .lock()
+        .map(|comp| comp.overlay.estado == EstadoOverlay::Ativo)
+        .unwrap_or(false);
+    if overlay_ativo {
+        if let Ok(config) = compartilhado.config.lock() {
+            garantir_atalhos(janela, &config.clone(), compartilhado);
+        }
+    } else {
+        soltar_atalhos(janela);
     }
     match montar_dados() {
         Some((dados, config)) => {
@@ -696,24 +894,50 @@ fn atualizar(janela: Handle) {
             unsafe {
                 let alfa = (config.opacidade.clamp(0.3, 1.0) * 255.0) as u8;
                 SetLayeredWindowAttributes(janela, 0, alfa, 0x2);
-                if ULTIMO_RET != (x, y, largura, altura) {
-                    ULTIMO_RET = (x, y, largura, altura);
-                    // HWND_TOPMOST, sem ativar, sem mudar dono.
-                    SetWindowPos(
+                let ret = (x, y, largura, altura);
+                let mudou = {
+                    let ultimo = ULTIMO_RET
+                        .lock()
+                        .map(|guarda| *guarda)
+                        .unwrap_or((0, 0, 0, 0));
+                    ultimo != ret
+                };
+                // Topmost reafirmado a cada ~1 s (jogo fullscreen
+                // pode empurrar o overlay para trás); falha de
+                // SetWindowPos NÃO é cacheada — retenta no próximo
+                // tick em vez de fingir que posicionou.
+                if mudou || tick % 20 == 0 {
+                    let ok = SetWindowPos(
                         janela,
-                        -1isize as Handle,
+                        -1isize as Handle, // HWND_TOPMOST
                         x,
                         y,
                         largura,
                         altura,
                         0x0010 | 0x0040, // NOACTIVATE | SHOWWINDOW
                     );
+                    if ok != 0 {
+                        if let Ok(mut ultimo) = ULTIMO_RET.lock() {
+                            *ultimo = ret;
+                        }
+                    } else {
+                        if let Ok(mut ultimo) = ULTIMO_RET.lock() {
+                            *ultimo = (0, 0, 0, 0);
+                        }
+                        if tick % 100 == 0 {
+                            lastro_rust::log(&format!(
+                                "overlay: SetWindowPos falhou (código {}); \
+                                 retentando",
+                                GetLastError()
+                            ));
+                        }
+                    }
                 }
                 if IsWindowVisible(janela) == 0 {
                     ShowWindow(janela, SW_SHOWNOACTIVATE);
                 }
                 // Redesenho ~10x/s (timer de 50 ms, pinta a cada 2).
-                if TICKS % 2 == 0 {
+                if tick % 2 == 0 {
                     InvalidateRect(janela, std::ptr::null(), 0);
                 }
             }
@@ -721,7 +945,9 @@ fn atualizar(janela: Handle) {
         None => unsafe {
             if IsWindowVisible(janela) != 0 {
                 ShowWindow(janela, SW_HIDE);
-                ULTIMO_RET = (0, 0, 0, 0);
+                if let Ok(mut ultimo) = ULTIMO_RET.lock() {
+                    *ultimo = (0, 0, 0, 0);
+                }
             }
         },
     }
@@ -746,11 +972,16 @@ fn laco_janela() {
             icone_pequeno: std::ptr::null_mut(),
         };
         if RegisterClassExW(&classe) == 0 {
-            lastro_rust::log(&format!(
-                "overlay: RegisterClassExW falhou (código {})",
-                GetLastError()
-            ));
-            return;
+            let codigo = GetLastError();
+            // 1410 = ERROR_CLASS_ALREADY_EXISTS: classe de uma
+            // janela anterior ainda registrada; dá para reusar.
+            if codigo != 1410 {
+                lastro_rust::log(&format!(
+                    "overlay: RegisterClassExW falhou (código {codigo})"
+                ));
+                INICIADO.store(false, Ordering::SeqCst);
+                return;
+            }
         }
         // WS_EX_TOPMOST | TRANSPARENT | LAYERED | TOOLWINDOW |
         // NOACTIVATE; WS_POPUP. Click-through e sem foco.
@@ -774,9 +1005,18 @@ fn laco_janela() {
                 "overlay: CreateWindowExW falhou (código {})",
                 GetLastError()
             ));
+            UnregisterClassW(nome.as_ptr(), instancia);
+            INICIADO.store(false, Ordering::SeqCst);
             return;
         }
-        SetTimer(janela, 1, 50, std::ptr::null_mut());
+        JANELA_HANDLE.store(janela as usize, Ordering::SeqCst);
+        if SetTimer(janela, 1, 50, std::ptr::null_mut()) == 0 {
+            lastro_rust::log(&format!(
+                "overlay: SetTimer falhou (código {}); janela sem \
+                 atualização",
+                GetLastError()
+            ));
+        }
         lastro_rust::log("overlay: janela nativa criada (oculta até ativar)");
         let mut mensagem = Mensagem {
             janela: std::ptr::null_mut(),
@@ -796,5 +1036,9 @@ fn laco_janela() {
             TranslateMessage(&mensagem);
             DispatchMessageW(&mensagem);
         }
+        // Saída do laço: nada fica registrado para trás.
+        JANELA_HANDLE.store(0, Ordering::SeqCst);
+        INICIADO.store(false, Ordering::SeqCst);
+        lastro_rust::log("overlay: janela nativa encerrada (timer/atalhos/classe soltos)");
     }
 }

@@ -131,6 +131,28 @@ pub const MOTIVO_CPU_TEMP: &str =
 pub const MOTIVO_DISCO_TEMP: &str =
     "sem leitura — ative os sensores completos (página Sensores) para ler a temperatura dos discos";
 
+
+/// Caminho de DLL do driver só dentro do diretório de sistema
+/// (de `GetSystemDirectoryW`): nome precisa ser nome puro de
+/// DLL, sem separador nem `:` — nada de nome solto no PATH nem
+/// caminho vindo de variável de ambiente. Mesma regra do
+/// tuning.rs (B6): `nvml.dll` plantado ao lado do portátil
+/// nunca é carregado.
+pub fn caminho_dll_system32(diretorio_sistema: &str, nome: &str) -> Option<String> {
+    if diretorio_sistema.is_empty()
+        || nome.is_empty()
+        || nome.contains(['\\', '/', ':'])
+        || !nome.to_ascii_lowercase().ends_with(".dll")
+    {
+        return None;
+    }
+    Some(format!(
+        "{}\\{}",
+        diretorio_sistema.trim_end_matches('\\'),
+        nome
+    ))
+}
+
 // =====================================================================
 // Windows
 // =====================================================================
@@ -238,7 +260,8 @@ mod win {
             buffer: *mut u8,
             tamanho: *mut u32,
         ) -> i32;
-        fn LoadLibraryW(nome: *const u16) -> Handle;
+        fn LoadLibraryExW(nome: *const u16, arquivo: Handle, flags: u32) -> Handle;
+        fn GetSystemDirectoryW(buffer: *mut u16, tamanho: u32) -> u32;
         fn GetProcAddress(modulo: Handle, nome: *const u8) -> *mut c_void;
         fn FreeLibrary(modulo: Handle) -> i32;
         fn GetLastError() -> u32;
@@ -712,28 +735,43 @@ mod win {
         }
     }
 
-    fn abrir_nvml() -> Result<Nvml, String> {
-        let mut candidatos: Vec<String> = Vec::new();
-        if let Ok(raiz) = std::env::var("SystemRoot") {
-            candidatos.push(format!(r"{raiz}\System32\nvml.dll"));
-        }
-        candidatos.push("nvml.dll".to_string());
-        candidatos.push(
-            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll".to_string(),
-        );
-        let mut modulo: Handle = std::ptr::null_mut();
-        for candidato in &candidatos {
-            modulo = unsafe { LoadLibraryW(largo(candidato).as_ptr()) };
-            if !modulo.is_null() {
-                break;
-            }
-        }
-        if modulo.is_null() {
-            let erro = unsafe { GetLastError() };
+    /// Carrega a nvml.dll somente da System32: caminho absoluto
+    /// via `GetSystemDirectoryW` (nada de `%SystemRoot%` de
+    /// ambiente, nome puro ou pasta do NVSMI) e `LoadLibraryExW`
+    /// com `LOAD_LIBRARY_SEARCH_SYSTEM32` (dependências também
+    /// só da System32). Sem diretório de sistema, recusa.
+    fn carregar_nvml_system32() -> Result<Handle, String> {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let mut buffer = [0u16; 512];
+        let tamanho = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), 512) };
+        if tamanho == 0 || tamanho as usize >= buffer.len() {
             return Err(format!(
-                "sem leitura — nvml.dll não encontrada (driver NVIDIA ausente? código {erro})"
+                "sem leitura — não achei o diretório de sistema para carregar a nvml.dll (código {})",
+                unsafe { GetLastError() }
             ));
         }
+        let diretorio = String::from_utf16_lossy(&buffer[..tamanho as usize]);
+        let caminho = caminho_dll_system32(&diretorio, "nvml.dll")
+            .ok_or("sem leitura — caminho da nvml.dll inválido")?;
+        let modulo = unsafe {
+            LoadLibraryExW(
+                largo(&caminho).as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if modulo.is_null() {
+            Err(format!(
+                "sem leitura — nvml.dll não encontrada na System32 (driver NVIDIA ausente? código {})",
+                unsafe { GetLastError() }
+            ))
+        } else {
+            Ok(modulo)
+        }
+    }
+
+    fn abrir_nvml() -> Result<Nvml, String> {
+        let modulo = carregar_nvml_system32()?;
         macro_rules! falhar {
             ($msg:expr) => {{
                 unsafe { FreeLibrary(modulo) };
@@ -1413,3 +1451,26 @@ mod win {
 }
 
 pub use win::{definir_iniciar_windows, estatico, iniciar_windows_ligado, instalados, Coletor};
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn caminho_dll_so_system32() {
+        assert_eq!(
+            caminho_dll_system32(r"C:\Windows\System32", "nvml.dll").as_deref(),
+            Some(r"C:\Windows\System32\nvml.dll")
+        );
+        assert_eq!(
+            caminho_dll_system32(r"C:\Windows\System32\", "nvml.dll").as_deref(),
+            Some(r"C:\Windows\System32\nvml.dll")
+        );
+        // Nome com caminho, separador ou vazio: recusa (DLL
+        // plantada ao lado do portátil nunca entra).
+        assert_eq!(caminho_dll_system32(r"C:\Windows\System32", r"..\nvml.dll"), None);
+        assert_eq!(caminho_dll_system32(r"C:\Windows\System32", r"C:\nvml.dll"), None);
+        assert_eq!(caminho_dll_system32("", "nvml.dll"), None);
+        assert_eq!(caminho_dll_system32(r"C:\Windows\System32", "nvml.exe"), None);
+    }
+}
