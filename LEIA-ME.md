@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.2 — Edição Leandro
+# Lastro Rust 0.9.3 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,24 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.3 — correção da regressão da 0.9.2
+
+- **Regressão da 0.9.2 (bug nosso, 2026-12-28 18:43):** a janela
+  abria, mas **todos os botões estavam mortos** — clicar em
+  "ativar sensores" não fazia nada, nem UAC aparecia. Causa: no
+  IPC (`WebMessageReceived`) o WebView2 reporta
+  `Source=about:blank` para a página embutida, não a URI
+  `data:...;base64,...` da navegação; a 0.9.2 exigia a URI exata
+  também no IPC e recusava todo comando da página.
+- **Correção:** o IPC (app e instalador) aceita `about:blank`
+  (âncora opcional) **além** da URI exata da sessão. Navegação
+  continua só pela URI exata. `about:blank` sozinha não autoriza
+  nada: o nonce de sessão continua obrigatório em cada comando
+  (o instalador ganhou nonce + CSP nesta versão), com os limites
+  de tamanho/taxa do B4 intactos.
+- **Portão de release continua:** sem release até a reinspeção
+  externa B1–B9 e o teste manual nos dois PCs.
 
 ## Novidades da 0.9.2 — correção da regressão da 0.9.1
 

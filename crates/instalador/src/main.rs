@@ -171,8 +171,11 @@ fn cabecalho_pe_valido(inicio: &[u8], tamanho_total: u64) -> bool {
 /// `data:text/html;charset=utf-8;base64,...`, não `about:blank`:
 /// a 0.9.1 recusou a própria página e abriu vazia (regressão
 /// corrigida na 0.9.2). Só a URI exata da página gerada nesta
-/// sessão passa, com âncora opcional; qualquer outro `data:`,
-/// `http:`, `file:`, `about:blank` etc. continua recusado.
+/// sessão passa na navegação, com âncora opcional. No IPC o
+/// WebView2 reporta `Source=about:blank` (regressão 0.9.2:
+/// botões mortos), então o IPC aceita também `about:blank`
+/// — que sozinha não autoriza nada: o nonce de sessão é
+/// obrigatório na mensagem, com CSP na página.
 fn base64_padrao(dados: &[u8]) -> String {
     const ALFABETO: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -220,6 +223,77 @@ fn origem_pagina_valida(uri: &str, uri_esperada: &str) -> bool {
         },
         None => false,
     }
+}
+
+fn origem_ipc_valida(uri: &str, uri_esperada: &str) -> bool {
+    if origem_pagina_valida(uri, uri_esperada) {
+        return true;
+    }
+    match uri.strip_prefix("about:blank") {
+        Some("") => true,
+        Some(fragmento) => match fragmento.strip_prefix('#') {
+            Some(ancora) => ancora
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Nonce de sessão do IPC do instalador (BCryptGenRandom,
+/// hex). Sem ele, nenhum comando da página roda — é ele, e
+/// não a origem about:blank, que autoriza.
+#[cfg(windows)]
+fn gerar_nonce_ipc() -> String {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algoritmo: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            tamanho: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            0x2, // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        )
+    };
+    if status != 0 {
+        registrar_log(&format!(
+            "BCryptGenRandom falhou (status {status:#x}); nonce de reserva"
+        ));
+        let semente = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0))
+            ^ ((std::process::id() as u128) << 64)
+            ^ (bytes.as_ptr() as u128);
+        let mut estado = semente | 1;
+        for byte in bytes.iter_mut() {
+            estado ^= estado << 13;
+            estado ^= estado >> 7;
+            estado ^= estado << 17;
+            *byte = (estado >> 64) as u8;
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(windows)]
+fn nonce_confere(esperado: &str, recebido: Option<&str>) -> bool {
+    let Some(recebido) = recebido else { return false };
+    esperado.len() == recebido.len()
+        && esperado
+            .bytes()
+            .zip(recebido.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// Resumo seguro de URI para o log: nunca a URI inteira.
@@ -2503,16 +2577,18 @@ mod janela {
         let _ = std::fs::create_dir_all(&perfil);
         let mut contexto = WebContext::new(Some(perfil));
         let proxy_pagina = proxy.clone();
-        let pagina_html = html(desinstalar_modo, webview2_ok);
-        // URI exata que o WebView2 reporta para esta página
-        // (data:...;base64,...); navegação e IPC só aceitam ela.
+        let nonce_ipc = gerar_nonce_ipc();
+        let pagina_html = html(desinstalar_modo, webview2_ok, &nonce_ipc);
+        // URI exata da navegação (data:...;base64,...). IPC
+        // aceita também about:blank (Source do
+        // WebMessageReceived); quem autoriza é o nonce.
         let uri_pagina = uri_pagina_embutida(&pagina_html);
         let uri_pagina_ipc = uri_pagina.clone();
         let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
             .with_html(pagina_html)
             .with_bounds(Rect::default())
             .with_ipc_handler(move |requisicao| {
-                if !origem_pagina_valida(
+                if !origem_ipc_valida(
                     &requisicao.uri().to_string(),
                     &uri_pagina_ipc,
                 ) {
@@ -2565,9 +2641,16 @@ mod janela {
             match evento {
                 Event::UserEvent(Evento::Pagina(mensagem)) => {
                     // Mensagens simples da página, sem JSON completo:
-                    // "instalar|area|menu|abrir", "desinstalar|apagar",
-                    // "fechar", "webview2".
-                    let partes: Vec<&str> = mensagem.split('|').collect();
+                    // "<nonce>|instalar|area|menu|abrir",
+                    // "<nonce>|desinstalar|apagar", "<nonce>|fechar",
+                    // "<nonce>|webview2". Sem o nonce da sessão,
+                    // nada roda (about:blank não autoriza).
+                    let mut partes: Vec<&str> = mensagem.split('|').collect();
+                    if !nonce_confere(&nonce_ipc, partes.first().copied()) {
+                        registrar_log("IPC recusado: nonce ausente ou errado");
+                        return;
+                    }
+                    partes.remove(0);
                     match partes.first().copied().unwrap_or("") {
                         "instalar" if !ocupado => {
                             ocupado = true;
@@ -2684,7 +2767,7 @@ mod janela {
         saida
     }
 
-    fn html(desinstalar_modo: bool, webview2_ok: bool) -> String {
+    fn html(desinstalar_modo: bool, webview2_ok: bool, nonce_ipc: &str) -> String {
         let (titulo, subtitulo, opcoes, botao) = if desinstalar_modo {
             (
                 "Desinstalar o Lastro Rust",
@@ -2723,6 +2806,7 @@ mod janela {
         };
         format!(
             r##"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <style>
   *{{box-sizing:border-box;margin:0;padding:0}}
   body{{background:#0b1220;color:#e2e8f0;font-family:"Segoe UI",system-ui,sans-serif;
@@ -2767,7 +2851,7 @@ de murilaiooo (Apache 2.0). Sensores completos: LibreHardwareMonitorLib
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-function enviar(m){{ if(window.ipc) window.ipc.postMessage(m); }}
+function enviar(m){{ if(window.ipc) window.ipc.postMessage("{nonce}|"+m); }}
 function marcado(id){{ const el=$(id); return el && el.checked ? "1" : "0"; }}
 $("principal").addEventListener("click", ()=>{{
   $("principal").disabled=true;
@@ -2795,6 +2879,7 @@ window.__fim=function(r){{
 }};
 </script></body></html>"##,
             modo = if desinstalar_modo { "desinstalar" } else { "instalar" },
+            nonce = nonce_ipc,
         )
     }
 }
@@ -2818,6 +2903,19 @@ mod testes {
         assert!(!origem_pagina_valida("https://exemplo.com/", &esperada));
         assert!(!origem_pagina_valida("file:///C:/x", &esperada));
         assert!(resumir_uri_log(&esperada).chars().count() < 140);
+        // Regressão 0.9.2: IPC recebe Source=about:blank.
+        assert!(origem_ipc_valida("about:blank", &esperada));
+        assert!(origem_ipc_valida("about:blank#secao", &esperada));
+        assert!(origem_ipc_valida(&esperada, &esperada));
+        assert!(!origem_ipc_valida("about:config", &esperada));
+        assert!(!origem_ipc_valida(
+            &uri_pagina_embutida("<html>outra</html>"),
+            &esperada
+        ));
+        assert!(!origem_ipc_valida("https://exemplo.com/", &esperada));
+        assert!(!origem_ipc_valida("file:///C:/x", &esperada));
+        // Navegação continua recusando about:blank.
+        assert!(!origem_pagina_valida("about:blank", &esperada));
     }
 
     #[test]

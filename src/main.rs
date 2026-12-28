@@ -1,4 +1,4 @@
-//! Lastro Rust 0.9.2 — Edição Leandro: janela em Rust (tao +
+//! Lastro Rust 0.9.3 — Edição Leandro: janela em Rust (tao +
 //! wry/WebView2, mesma stack dos outros programas do Leandro).
 //! Recriação original inspirada no Lastro de murilaiooo
 //! (github.com/murilaiooo/lastro, Apache 2.0) — nenhum código do
@@ -1929,10 +1929,12 @@ fn executar() {
     let html = ui::HTML
         .replace("__VERSAO__", core::VERSAO)
         .replace("__NONCE_IPC__", &nonce_ipc);
-    // URI exata que o WebView2 reporta para esta página
-    // (data:...;base64,...). Navegação e IPC só aceitam ela
-    // (com âncora opcional); o nonce continua obrigatório no
-    // corpo de cada comando.
+    // URI exata que o WebView2 reporta para esta página na
+    // navegação (data:...;base64,...). Navegação só aceita
+    // ela; o IPC aceita também about:blank, que é o Source
+    // do WebMessageReceived (regressão 0.9.2: botões mortos).
+    // about:blank sozinha não autoriza nada: o nonce de
+    // sessão continua obrigatório no corpo de cada comando.
     let uri_pagina = core::pagina::uri_pagina_embutida(&html);
     let uri_pagina_ipc = uri_pagina.clone();
     let pagina = match WebViewBuilder::new_with_web_context(&mut contexto)
@@ -1966,8 +1968,10 @@ fn executar() {
                         core::log(&format!("IPC recusado: {motivo}"));
                     }
                 };
-                // Origem: só a página embutida exata desta sessão.
-                if !core::pagina::origem_pagina_valida(
+                // Origem do IPC: página exata ou about:blank
+                // (Source do WebMessageReceived). Quem autoriza
+                // é o nonce conferido em tratar_pagina.
+                if !core::pagina::origem_ipc_valida(
                     &requisicao.uri().to_string(),
                     &uri_pagina_ipc,
                 ) {
