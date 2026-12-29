@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "lastro-rust"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "embed-resource",
  "serde",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "lastro-rust-instalador"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "embed-resource",
  "sha2 0.10.9",

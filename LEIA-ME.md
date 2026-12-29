@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.5 — Edição Leandro
+# Lastro Rust 0.9.6 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,22 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.6 — temp limit pelas políticas térmicas
+
+- **Print do Leandro (2026-12-28 21:26, 0.9.5):** helper elevado
+  ativo e Aplicar aceito/relido (curva VF, memória, power, fan);
+  único X era o temp limit — o limiar acústico do NVML
+  (`ACOUSTIC_CURR`) não lê no GeForce/driver 621.61, nem elevado.
+- **Caminho novo:** temp limit pelas **políticas térmicas NVAPI**
+  (`ClientThermalPoliciesGetInfo/GetStatus/SetStatus`, o caminho
+  das ferramentas de OC; IDs/layouts publicados pela comunidade,
+  NvAPIWrapper LGPL-3.0 — só os números, código nosso), com
+  leitura do atual/faixa, escrita RMW pelo helper elevado e
+  leitura de volta. Limiar acústico NVML fica de reserva.
+- **Se nenhum dos dois ler:** controle desabilitado com aviso
+  honesto e códigos crus no log — sem faixa conservadora fingindo
+  escrita e sem "aplicação parcial" por item indisponível.
 
 ## Novidades da 0.9.5 — helper elevado de tuning
 

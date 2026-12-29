@@ -142,6 +142,90 @@ pub fn faixa_ou_conservadora(
         _ => (conservadora, false),
     }
 }
+/// Políticas térmicas NVAPI (0.9.6): é o caminho que as
+/// ferramentas de OC usam para o temp limit — o limiar
+/// acústico do NVML não responde no GeForce/driver 621.61
+/// (nem elevado, print 0.9.5) e o SDK NVAPI público não tem
+/// setter de temp limit. IDs/layouts são fatos publicados
+/// pela comunidade (NvAPIWrapper, LGPL-3.0 — só os números,
+/// código nosso): ClientThermalPoliciesGetInfo 0xD258BB5,
+/// GetStatus 0xE9C425A1, SetStatus 0x34C0B13D. Info V2
+/// (104 B): versão u32, count u8 em +4, entradas de 24 B em
+/// +8 (controller i32, desconhecido, min/default/max em
+/// °C×256, desconhecido). Status V2 (56 B): versão, count
+/// u32 em +4, entradas de 12 B em +8 (controller, alvo
+/// °C×256, pstate). Controller GPU = 1.
+pub const TERMICA_INFO_TAM: usize = 104;
+pub const TERMICA_STATUS_TAM: usize = 56;
+pub const TERMICA_CONTROLADOR_GPU: i32 = 1;
+
+fn ler_i32_puro(buffer: &[u8], offset: usize) -> Option<i32> {
+    buffer
+        .get(offset..offset + 4)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
+}
+
+/// (atual °C, faixa °C) das políticas térmicas, ou None se o
+/// layout não fechar (count fora de 1..=4, sem entrada do
+/// controlador GPU, valores implausíveis) — lixo de layout
+/// desabilita, nunca vira número inventado.
+pub fn temp_limit_de_politicas(info: &[u8], status: &[u8]) -> Option<(i32, (i32, i32))> {
+    if info.len() < TERMICA_INFO_TAM || status.len() < TERMICA_STATUS_TAM {
+        return None;
+    }
+    let count_info = *info.get(4)? as usize;
+    let count_status = ler_i32_puro(status, 4)? as usize;
+    if !(1..=4).contains(&count_info) || !(1..=4).contains(&count_status) {
+        return None;
+    }
+    let mut faixa = None;
+    for i in 0..count_info {
+        let base = 8 + i * 24;
+        if ler_i32_puro(info, base)? == TERMICA_CONTROLADOR_GPU {
+            let min = ler_i32_puro(info, base + 8)? >> 8;
+            let max = ler_i32_puro(info, base + 16)? >> 8;
+            faixa = faixa_efetiva(Some((min, max)), TEMP_LIMIT_LIMITES_C);
+        }
+    }
+    let mut atual = None;
+    for i in 0..count_status {
+        let base = 8 + i * 12;
+        if ler_i32_puro(status, base)? == TERMICA_CONTROLADOR_GPU {
+            atual = Some(ler_i32_puro(status, base + 4)? >> 8);
+        }
+    }
+    match (atual, faixa) {
+        (Some(atual), Some(faixa))
+            if (TEMP_LIMIT_LIMITES_C.0..=TEMP_LIMIT_LIMITES_C.1).contains(&atual) =>
+        {
+            Some((atual, faixa))
+        }
+        _ => None,
+    }
+}
+
+/// Grava o alvo (°C×256) na entrada do controlador GPU do
+/// buffer de status lido (RMW: count, pstate e demais
+/// entradas intactos). False se não houver essa entrada.
+pub fn gravar_alvo_termico(status: &mut [u8], alvo_c: i32) -> bool {
+    if status.len() < TERMICA_STATUS_TAM {
+        return false;
+    }
+    let count = match ler_i32_puro(status, 4) {
+        Some(c) if (1..=4).contains(&c) => c as usize,
+        _ => return false,
+    };
+    for i in 0..count {
+        let base = 8 + i * 12;
+        if ler_i32_puro(status, base) == Some(TERMICA_CONTROLADOR_GPU) {
+            status[base + 4..base + 8]
+                .copy_from_slice(&(alvo_c * 256).to_le_bytes());
+            return true;
+        }
+    }
+    false
+}
+
 /// Falhas seguidas de escrita no tick do fan antes de desistir
 /// do modo manual/curva e voltar ao automático (com aviso).
 pub const FAN_TICK_MAX_FALHAS: u32 = 5;
@@ -1281,6 +1365,10 @@ mod win {
     const ID_FAN_GET_STATUS: u32 = 0x35AE_D5E8;
     const ID_FAN_GET_CONTROL: u32 = 0x814B_209F;
     const ID_FAN_SET_CONTROL: u32 = 0xA589_71A5;
+    // Políticas térmicas (temp limit, 0.9.6 — ver nota no topo).
+    const ID_TERMICA_GET_INFO: u32 = 0x0D25_8BB5;
+    const ID_TERMICA_GET_STATUS: u32 = 0x0E9C_425A1;
+    const ID_TERMICA_SET_STATUS: u32 = 0x34C0_B13D;
 
     type FnQuery = unsafe extern "system" fn(u32) -> *mut c_void;
     type FnSimples = unsafe extern "system" fn() -> i32;
@@ -1493,6 +1581,48 @@ mod win {
             } else {
                 Err(self.erro_texto(codigo))
             }
+        }
+
+        /// Como `chamar`, mas devolve o código cru (None =
+        /// função ausente) para diagnóstico no log.
+        fn chamar_codigo(&self, id: u32, buffer: &mut [u8]) -> Option<i32> {
+            let f = self.funcao(id)?;
+            Some(unsafe { f(self.gpu, buffer.as_mut_ptr()) })
+        }
+
+        /// Temp limit pelas políticas térmicas NVAPI:
+        /// (atual, faixa, código info, código status).
+        fn temp_limit_politicas(
+            &self,
+        ) -> (Option<(i32, (i32, i32))>, Option<i32>, Option<i32>) {
+            let mut info = vec![0u8; TERMICA_INFO_TAM];
+            gravar_u32(&mut info, 0, versao(2, TERMICA_INFO_TAM));
+            let codigo_info = self.chamar_codigo(ID_TERMICA_GET_INFO, &mut info);
+            let mut status = vec![0u8; TERMICA_STATUS_TAM];
+            gravar_u32(&mut status, 0, versao(2, TERMICA_STATUS_TAM));
+            let codigo_status =
+                self.chamar_codigo(ID_TERMICA_GET_STATUS, &mut status);
+            let lido = if codigo_info == Some(0) && codigo_status == Some(0) {
+                temp_limit_de_politicas(&info, &status)
+            } else {
+                None
+            };
+            (lido, codigo_info, codigo_status)
+        }
+
+        /// Escreve o temp limit via SetThermalPoliciesStatus
+        /// (RMW do status lido). Erro visível com código.
+        fn escrever_temp_limit_politicas(&self, alvo_c: i32) -> Result<(), String> {
+            let mut status = vec![0u8; TERMICA_STATUS_TAM];
+            gravar_u32(&mut status, 0, versao(2, TERMICA_STATUS_TAM));
+            self.chamar(ID_TERMICA_GET_STATUS, &mut status)?;
+            if !gravar_alvo_termico(&mut status, alvo_c) {
+                return Err(
+                    "políticas térmicas sem entrada do controlador GPU — nada escrito"
+                        .into(),
+                );
+            }
+            self.chamar(ID_TERMICA_SET_STATUS, &mut status)
         }
     }
 
@@ -2239,15 +2369,21 @@ mod win {
         // Temp limit = limiar acústico NVML (enum documentado:
         // ACOUSTIC_MIN=4, ACOUSTIC_CURR=5, ACOUSTIC_MAX=6).
         fn temp_limiar(&self, tipo: u32) -> Option<i32> {
+            self.temp_limiar_codigo(tipo).0
+        }
+        /// (valor, código cru NVML; None = símbolo ausente).
+        fn temp_limiar_codigo(&self, tipo: u32) -> (Option<i32>, Option<i32>) {
             let f: unsafe extern "system" fn(usize, u32, *mut i32) -> NvmlRet =
-                simbolo(self.modulo, "nvmlDeviceGetTemperatureThreshold")?;
+                match simbolo(self.modulo, "nvmlDeviceGetTemperatureThreshold") {
+                    Some(f) => f,
+                    None => return (None, None),
+                };
             let mut valor: i32 = 0;
-            if unsafe { f(self.aparelho, tipo, &mut valor) } == 0
-                && (0..=120).contains(&valor)
-            {
-                Some(valor)
+            let codigo = unsafe { f(self.aparelho, tipo, &mut valor) };
+            if codigo == 0 && (0..=120).contains(&valor) {
+                (Some(valor), Some(codigo))
             } else {
-                None
+                (None, Some(codigo))
             }
         }
         fn escrever_temp_limiar(&self, valor: i32) -> Result<(), String> {
@@ -2558,21 +2694,11 @@ mod win {
                             .into(),
                     ),
                 }
-                estado.temp_limit_c = nvml.temp_limiar(5);
-                estado.temp_limit_faixa = nvml.temp_faixa();
-                if nvml.temp_faixa_lida().is_none() {
-                    estado.avisos.push(format!(
-                        "temp limit: driver não expôs faixa — faixa conservadora {}..{} °C (uso próprio; o driver pode recusar na escrita)",
-                        TEMP_LIMIT_CONSERVADOR_C.0, TEMP_LIMIT_CONSERVADOR_C.1
-                    ));
-                }
                 temp_legivel = nvml.temp_c().is_some();
                 estado.escrita.memoria =
                     escrita_liberada && estado.mem_offset_faixa.is_some();
                 estado.escrita.power_limit =
                     escrita_liberada && estado.power_limit_faixa_pct.is_some();
-                estado.escrita.temp_limit =
-                    escrita_liberada && estado.temp_limit_faixa.is_some();
             } else {
                 estado.avisos.push(
                     "NVML indisponível: memória, power limit, temp limit e temperatura do failsafe fora"
@@ -2623,6 +2749,45 @@ mod win {
                 estado
                     .avisos
                     .push("NVAPI indisponível: curva VF e fans da GPU fora".into());
+            }
+            // Temp limit (0.9.6): políticas térmicas NVAPI
+            // primeiro (caminho das ferramentas de OC); limiar
+            // acústico NVML depois; nenhum dos dois = controle
+            // desabilitado declarado, sem faixa conservadora
+            // fingindo escrita que o driver não aceita ler.
+            {
+                let (politicas, cod_info, cod_status) = match &interno.nvapi {
+                    Some(nvapi) => nvapi.temp_limit_politicas(),
+                    None => (None, None, None),
+                };
+                let (acustico, cod_acustico) = match &interno.nvml {
+                    Some(nvml) => nvml.temp_limiar_codigo(5),
+                    None => (None, None),
+                };
+                if let Some((atual, faixa)) = politicas {
+                    estado.temp_limit_c = Some(atual);
+                    estado.temp_limit_faixa = Some(faixa);
+                    estado.escrita.temp_limit = escrita_liberada;
+                } else if let Some(atual) = acustico {
+                    estado.temp_limit_c = Some(atual);
+                    estado.temp_limit_faixa =
+                        interno.nvml.as_ref().and_then(|n| n.temp_faixa());
+                    estado.escrita.temp_limit =
+                        escrita_liberada && estado.temp_limit_faixa.is_some();
+                } else if interno.nvapi.is_some() || interno.nvml.is_some() {
+                    estado.temp_limit_c = None;
+                    estado.temp_limit_faixa = None;
+                    estado.escrita.temp_limit = false;
+                    estado.avisos.push(format!(
+                        "temp limit: driver não expôs leitura (políticas térmicas NVAPI info {cod_info:?}/status {cod_status:?}; limiar acústico NVML {cod_acustico:?}) — controle desabilitado"
+                    ));
+                    static LOG_TEMP: std::sync::Once = std::sync::Once::new();
+                    LOG_TEMP.call_once(|| {
+                        crate::log(&format!(
+                            "tuning temp limit sem leitura: NVAPI ClientThermalPoliciesGetInfo codigo {cod_info:?}, GetStatus {cod_status:?}; NVML GetTemperatureThreshold(ACOUSTIC_CURR=5) codigo {cod_acustico:?} — controle desabilitado"
+                        ));
+                    });
+                }
             }
             if let Some(aviso) = &interno.aviso_fan {
                 estado.avisos.push(aviso.clone());
@@ -3200,6 +3365,10 @@ mod win {
                     "não foi mexido nesta sessão — nada a restaurar".into(),
                 ));
             } else if let Some(temp) = temp_pedido {
+                // 0.9.6: políticas térmicas NVAPI primeiro;
+                // limiar acústico NVML depois; nenhum dos dois
+                // lendo = indisponível declarado (não é erro nem
+                // "aplicação parcial": nada foi prometido).
                 let pedido = format!("temp limit {temp} °C");
                 if let Some(motivo) = &desabilitada {
                     linhas.push(LinhaResultado::erro(
@@ -3207,64 +3376,108 @@ mod win {
                         pedido,
                         motivo.clone(),
                     ));
-                } else if nvml.is_none() {
-                    linhas.push(LinhaResultado::erro(
-                        "Temp limit",
-                        pedido,
-                        "NVML indisponível — temp limit não escrito".into(),
-                    ));
-                } else if let Some(nvml) = nvml.as_ref() {
-                    match prender_faixa(temp, nvml.temp_faixa()) {
-                        None => linhas.push(LinhaResultado::erro(
+                } else {
+                    let (politicas, cod_info, cod_status) = match nvapi.as_ref() {
+                        Some(n) => n.temp_limit_politicas(),
+                        None => (None, None, None),
+                    };
+                    let (acustico, cod_acustico) = match nvml.as_ref() {
+                        Some(n) => n.temp_limiar_codigo(5),
+                        None => (None, None),
+                    };
+                    let (atual, faixa, via_politicas) =
+                        if let Some((atual, faixa)) = politicas {
+                            (Some(atual), Some(faixa), true)
+                        } else if acustico.is_some() {
+                            (
+                                acustico,
+                                nvml.as_ref().and_then(|n| n.temp_faixa()),
+                                false,
+                            )
+                        } else {
+                            (None, None, false)
+                        };
+                    if atual.is_none() && originais.temp_limit_c.is_none() {
+                        crate::log(&format!(
+                            "tuning temp limit indisponivel no aplicar: NVAPI info {cod_info:?}/status {cod_status:?}; NVML acustico {cod_acustico:?}"
+                        ));
+                        linhas.push(LinhaResultado::ok(
                             "Temp limit",
                             pedido,
-                            "faixa de temp limit inválida — nada escrito"
+                            "indisponível neste driver (sem leitura pelas políticas térmicas NVAPI nem pelo limiar acústico NVML) — nada escrito, controle desabilitado"
                                 .into(),
-                        )),
-                        Some(alvo) => {
-                            let original_guardado =
-                                originais.temp_limit_c.is_some();
-                            let atual = nvml.temp_limiar(5);
-                            if !original_guardado && atual.is_none() {
-                                linhas.push(LinhaResultado::erro(
-                                    "Temp limit",
-                                    pedido,
-                                    "não li o temp limit atual para guardar o original — nada escrito"
-                                        .into(),
-                                ));
-                            } else {
-                                if !original_guardado {
+                        ));
+                    } else {
+                        match prender_faixa(temp, faixa) {
+                            None => linhas.push(LinhaResultado::erro(
+                                "Temp limit",
+                                pedido,
+                                "faixa de temp limit inválida — nada escrito"
+                                    .into(),
+                            )),
+                            Some(alvo) => {
+                                if originais.temp_limit_c.is_none() {
                                     originais.temp_limit_c = atual;
                                 }
                                 *aplicado = true;
-                                match nvml.escrever_temp_limiar(alvo) {
-                                    Ok(()) => match nvml.temp_limiar(5) {
-                                        Some(relido) if (relido - alvo).abs() <= 1 => {
-                                            if modo != ModoAplicar::Aplicar {
-                                                originais.temp_limit_c = None;
+                                let escrita = if via_politicas {
+                                    nvapi
+                                        .as_ref()
+                                        .map(|n| {
+                                            n.escrever_temp_limit_politicas(alvo)
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Err("NVAPI indisponível".into())
+                                        })
+                                } else {
+                                    nvml.as_ref()
+                                        .map(|n| n.escrever_temp_limiar(alvo))
+                                        .unwrap_or_else(|| {
+                                            Err("NVML indisponível".into())
+                                        })
+                                };
+                                match escrita {
+                                    Ok(()) => {
+                                        let relido = if via_politicas {
+                                            nvapi.as_ref().and_then(|n| {
+                                                n.temp_limit_politicas()
+                                                    .0
+                                                    .map(|(a, _)| a)
+                                            })
+                                        } else {
+                                            nvml.as_ref()
+                                                .and_then(|n| n.temp_limiar(5))
+                                        };
+                                        match relido {
+                                            Some(r) if (r - alvo).abs() <= 1 => {
+                                                if modo != ModoAplicar::Aplicar {
+                                                    originais.temp_limit_c = None;
+                                                }
+                                                linhas.push(LinhaResultado::ok(
+                                                    "Temp limit",
+                                                    format!("temp limit {alvo} °C"),
+                                                    format!("{r} °C (relido)"),
+                                                ));
                                             }
-                                            linhas.push(LinhaResultado::ok(
-                                                "Temp limit",
-                                                format!("temp limit {alvo} °C"),
-                                                format!("{relido} °C (relido)"),
-                                            ));
-                                        }
-                                        Some(relido) => linhas.push(
-                                            LinhaResultado::erro(
-                                                "Temp limit",
-                                                format!("temp limit {alvo} °C"),
-                                                format!(
-                                                    "leitura de volta divergiu: {relido} °C"
+                                            Some(r) => linhas.push(
+                                                LinhaResultado::erro(
+                                                    "Temp limit",
+                                                    format!("temp limit {alvo} °C"),
+                                                    format!(
+                                                        "leitura de volta divergiu: {r} °C"
+                                                    ),
                                                 ),
                                             ),
-                                        ),
-                                        None => linhas.push(LinhaResultado::erro(
-                                            "Temp limit",
-                                            format!("temp limit {alvo} °C"),
-                                            "escrito, mas a leitura de volta falhou"
-                                                .into(),
-                                        )),
-                                    },
+                                            None => linhas.push(
+                                                LinhaResultado::erro(
+                                                    "Temp limit",
+                                                    format!("temp limit {alvo} °C"),
+                                                    "escrito, mas a leitura de volta falhou"
+                                                        .into(),
+                                                ),
+                                            ),
+                                        }
+                                    }
                                     Err(e) => linhas.push(LinhaResultado::erro(
                                         "Temp limit",
                                         format!("temp limit {alvo} °C"),
@@ -4373,6 +4586,38 @@ mod testes {
             faixa_efetiva(Some((50, 150)), POWER_LIMIT_LIMITES_PCT),
             Some((50, 150))
         );
+    }
+
+    #[test]
+    fn temp_limit_politicas_parse_e_alvo() {
+        let mut info = vec![0u8; TERMICA_INFO_TAM];
+        info[4] = 1;
+        info[8..12].copy_from_slice(&1i32.to_le_bytes());
+        info[16..20].copy_from_slice(&(65 * 256i32).to_le_bytes());
+        info[20..24].copy_from_slice(&(83 * 256i32).to_le_bytes());
+        info[24..28].copy_from_slice(&(90 * 256i32).to_le_bytes());
+        let mut status = vec![0u8; TERMICA_STATUS_TAM];
+        status[4..8].copy_from_slice(&1i32.to_le_bytes());
+        status[8..12].copy_from_slice(&1i32.to_le_bytes());
+        status[12..16].copy_from_slice(&(83 * 256i32).to_le_bytes());
+        assert_eq!(
+            temp_limit_de_politicas(&info, &status),
+            Some((83, (65, 90)))
+        );
+        // RMW do alvo preserva count/controller/pstate.
+        assert!(gravar_alvo_termico(&mut status, 75));
+        assert_eq!(
+            temp_limit_de_politicas(&info, &status),
+            Some((75, (65, 90)))
+        );
+        // Lixo de layout: count absurdo / sem controlador GPU.
+        let mut lixo = info.clone();
+        lixo[4] = 9;
+        assert_eq!(temp_limit_de_politicas(&lixo, &status), None);
+        let mut sem_gpu = status.clone();
+        sem_gpu[8..12].copy_from_slice(&2i32.to_le_bytes());
+        assert_eq!(temp_limit_de_politicas(&info, &sem_gpu), None);
+        assert!(!gravar_alvo_termico(&mut sem_gpu, 70));
     }
 
     #[test]

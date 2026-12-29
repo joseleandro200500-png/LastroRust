@@ -107,7 +107,12 @@ LACT (<https://github.com/ilya-zlobintsev/LACT>, licença MIT, issue
 (<https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>,
 MPL-2.0, `NvApi.cs`). Nenhum código desses projetos foi copiado; a
 implementação em `src/tuning.rs` é original, escrita a partir dos
-IDs/layouts publicados, com crédito aqui e no LEIA-ME. Nenhum binário
+IDs/layouts publicados, com crédito aqui e no LEIA-ME. O temp
+limit (0.9.6) usa as políticas térmicas NVAPI
+(`ClientThermalPoliciesGetInfo/GetStatus/SetStatus`); IDs e
+layouts publicados pelo NvAPIWrapper
+(<https://github.com/falahati/NvAPIWrapper>, LGPL-3.0) — só os
+números, nenhum código copiado. Nenhum binário
 deles é distribuído. MSI Afterburner é marca da MSI; nenhuma
 interface, asset ou marca dele foi copiada — só as funções foram
 recriadas.
