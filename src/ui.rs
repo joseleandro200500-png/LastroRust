@@ -684,9 +684,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       <div class="detalhe" id="tu-curva-info" style="font-size:13.5px">Lendo a curva da placa…</div>
       <div class="linha-botoes">
         <button class="acao secundario" id="tu-curva-travar">Travar ponto selecionado (lock)</button>
+        <button class="acao secundario" id="tu-clock-travar">Travar clock no ponto (NVML)</button>
+        <button class="acao secundario" id="tu-clock-destravar">Destravar clock</button>
         <button class="acao secundario" id="tu-curva-desfazer">Desfazer edição</button>
         <button class="acao secundario" id="tu-curva-limpar">Limpar edição</button>
       </div>
+      <div class="detalhe" id="tu-clock-estado" style="font-size:13.5px"></div>
       <p class="nota">Arraste um ponto para cima/baixo (ou selecione e use ↑/↓,
         passo de 15 MHz; ←/→ troca de ponto). A linha fantasma é a curva como
         está na placa agora; o ponto pulsante é onde a GPU está operando ao vivo.
@@ -694,7 +697,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         na mesma frequência, então a placa não sobe de tensão atrás de clock —
         é o undervolt clássico (ex.: 2700 MHz travado em 900 mV). A curva é
         monotônica: ponto de tensão maior nunca fica abaixo do anterior.
-        Aplicar escreve os offsets e <b>lê de volta</b> o que o driver aceitou.</p>
+        Aplicar escreve os offsets e <b>lê de volta</b> o que o driver aceitou.
+        <b>Travar clock no ponto (NVML)</b> é o lock real estilo Ctrl+L:
+        fixa min=max na frequência do ponto selecionado pelo helper elevado
+        (UAC uma vez) e <b>destrava no Reset e ao fechar</b> (salvo “manter ao
+        fechar”); GeForce pode recusar — o erro aparece aqui, sem fingir.</p>
     </div>
 
     <h2>Curva de fan da GPU</h2>
@@ -2107,7 +2114,7 @@ function tuPodeEscrever(campo){
 }
 function tuAlgumaEscrita(){
   return ["curva_vf","core_offset","memoria","power_limit","temp_limit",
-    "fan_manual","curva_fan","fan_automatico"].some(c=>tuPodeEscrever(c));
+    "fan_manual","curva_fan","fan_automatico","clock_lock"].some(c=>tuPodeEscrever(c));
 }
 function tuFanAbaixoDoPiso(){ return $("tu-fan-abaixo-piso").checked; }
 // Piso efetivo do fan: maior entre o min da placa e 20%
@@ -2229,6 +2236,14 @@ function tuAtualizarBotoes(){
   $("tu-aplicar").disabled=!alguma;
   $("tu-reset").disabled=!alguma;
   $("tu-curva-travar").disabled=!tuPodeEscrever("curva_vf");
+  $("tu-clock-travar").disabled=!tuPodeEscrever("clock_lock");
+  $("tu-clock-destravar").disabled=!tuPodeEscrever("clock_lock");
+  const travado=tuEstado&&tuEstado.clock_travado_mhz;
+  $("tu-clock-estado").textContent=travado
+    ?"🔒 Clock travado via NVML em "+travado+" MHz nesta sessão — destrava no Reset, no botão Destravar e ao fechar (salvo “manter ao fechar”)."
+    :(tuPodeEscrever("clock_lock")
+      ?"Clock destravado. Selecione um ponto da curva e use “Travar clock no ponto (NVML)” p/ fixar min=max nele."
+      :"");
   $("tu-fancurva-ativa").disabled=!tuPodeEscrever("curva_fan");
   $("tu-fan-abaixo-piso").disabled=
     !(tuPodeEscrever("fan_manual")||tuPodeEscrever("curva_fan"));
@@ -2258,6 +2273,19 @@ $("tu-curva-travar").addEventListener("click",()=>{
   for(const p of tuEstado.curva)
     if(p.tensao_mv>=ponto.tensao_mv) tuEditados[p.indice]=alvo;
   tuDesenharCurva(); tuInfoCurva();
+});
+$("tu-clock-travar").addEventListener("click",()=>{
+  if(!tuPodeEscrever("clock_lock")||!tuEstado||!tuEstado.curva.length) return;
+  const ponto=tuEstado.curva.find(p=>p.indice===tuSelecionado)
+    ||tuEstado.curva[Math.floor(tuEstado.curva.length/2)];
+  if(!ponto) return;
+  const alvo=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
+    :ponto.base_mhz+ponto.offset_mhz;
+  enviar({cmd:"tuning-clock",acao:"travar",mhz:alvo});
+});
+$("tu-clock-destravar").addEventListener("click",()=>{
+  if(!tuPodeEscrever("clock_lock")) return;
+  enviar({cmd:"tuning-clock",acao:"destravar"});
 });
 $("tu-fancurva-ativa").addEventListener("change",tuDesenharFan);
 $("tu-fan-abaixo-piso").addEventListener("change",()=>{
@@ -2459,8 +2487,12 @@ function tuPontoPerto(canvas,evento){
     if(tuArrastando===null||!tuEstado||!tuPodeEscrever("curva_vf")) return;
     const ponto=tuEstado.curva.find(p=>p.indice===tuArrastando); if(!ponto) return;
     const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas);
+    // Mesmo piso/teto do backend: base ±1000 MHz — nada de
+    // montar lock impossível na tela p/ descobrir no Aplicar.
+    const pisoPonto=Math.max(1,ponto.base_mhz-1000);
+    const tetoPonto=ponto.base_mhz+1000;
     let alvo=Math.round(esc2.freqDeY(e.clientY-ret.top)/15)*15;
-    alvo=Math.max(1,Math.min(ponto.base_mhz+1000,alvo));
+    alvo=Math.max(pisoPonto,Math.min(tetoPonto,alvo));
     tuEditados[ponto.indice]=alvo;
     tuDesenharCurva(); tuInfoCurva();
   });
@@ -2479,7 +2511,9 @@ function tuPontoPerto(canvas,evento){
       const ponto=ordenada[pos];
       const atual=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
         :ponto.base_mhz+ponto.offset_mhz;
-      tuEditados[ponto.indice]=Math.max(1,Math.min(ponto.base_mhz+1000,
+      const pisoPonto=Math.max(1,ponto.base_mhz-1000);
+      const tetoPonto=ponto.base_mhz+1000;
+      tuEditados[ponto.indice]=Math.max(pisoPonto,Math.min(tetoPonto,
         atual+(e.key==="ArrowUp"?15:-15)));
     } else return;
     tuSelecionado=ordenada[pos].indice;

@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.7 — Edição Leandro
+# Lastro Rust 0.9.8 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,35 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.8 — correções de tuning + lock real de clock
+
+Documento de correções que o Leandro trouxe (origem Gemini),
+avaliado item a item contra o código e a realidade provada na
+RTX 5060 dele (curva já escreve/relê, casamento ok, UAC uma vez):
+
+- **Leitura da curva tolerante:** ponto incomum/outro domínio é
+  ignorado com log cru, sem abortar a curva; valor numérico
+  implausível em ponto do núcleo segue recusando (pode ser layout
+  deslocado) com o motivo exato no log.
+- **Erro de lock detalhado:** ponto, base, faixa comum piso..teto
+  e frequência mínima aceitável p/ achatar naquele ponto.
+- **Editor com piso/teto reais:** arraste e teclado presos a
+  base ±1000 MHz, igual ao backend.
+- **Offsets consistentes:** sem core offset, ponto não editado
+  preserva o offset atual da placa; com core, deslocamento
+  uniforme explícito sobre a base.
+- **Leitura de volta tolerante:** ajuste do driver em ponto
+  extremo vira aviso detalhado; erro só com 0 confirmados ou
+  divergência grande na maioria.
+- **Erros classificados na tela:** sem privilégio (UAC) ×
+  casamento NVAPI×NVML × layout V/F rejeitado, com o detalhe cru.
+- **Lock real de clock (NVML):** botão "Travar clock no ponto
+  (NVML)" fixa min=max na frequência do ponto selecionado pelo
+  helper elevado (`nvmlDeviceSetGpuLockedClocks`), estado visível
+  na página, "Destravar clock" ao lado, e Reset/fechar/heartbeat
+  sempre destravam (`nvmlDeviceResetGpuLockedClocks`) — salvo
+  "manter ao fechar". GeForce pode recusar: o erro aparece.
 
 ## Novidades da 0.9.7 — parser do temp limit corrigido
 

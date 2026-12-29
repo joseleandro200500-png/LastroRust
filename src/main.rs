@@ -1205,6 +1205,37 @@ impl App {
                     let _ = proxy.send_event(Evento::Tuning(json));
                 });
             }
+            "tuning-clock" => {
+                // Lock real de clock NVML (0.9.8): travar no
+                // ponto / destravar, pelo helper elevado.
+                let acao = pedido["acao"].as_str().unwrap_or("").to_string();
+                let mhz = pedido["mhz"].as_i64().unwrap_or(0) as i32;
+                if acao == "travar" && !self.confirmar_tuning_se_preciso() {
+                    core::log("tuning (lock de clock): cancelado na confirmação nativa");
+                    return;
+                }
+                if acao == "travar" {
+                    self.atualizar_config_tuning(|t| t.aviso_aceito = true);
+                }
+                let tuning = self.tuning.clone();
+                let config = self.config_tuning();
+                let proxy = self.proxy.clone();
+                enfileirar_trabalho("tuning-clock", move || {
+                    let resultado = if acao == "travar" {
+                        tuning.travar_clock(mhz)
+                    } else {
+                        tuning.destravar_clock()
+                    };
+                    let json = json!({
+                        "tipo": "estado",
+                        "estado": tuning.estado(),
+                        "config": config,
+                        "resultado": resultado,
+                    })
+                    .to_string();
+                    let _ = proxy.send_event(Evento::Tuning(json));
+                });
+            }
             "tuning-perfil" => {
                 let acao = pedido["acao"].as_str().unwrap_or("").to_string();
                 let indice = pedido["indice"].as_u64().unwrap_or(99) as usize;

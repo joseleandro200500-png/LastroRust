@@ -414,9 +414,32 @@ fn impor_finais(
                     .min()
                     .unwrap_or(piso_run);
                 let menor = *alvos[i..j].iter().min().unwrap_or(&pedido);
-                let nivel = arredondar_dentro(menor, piso_run, teto_run).ok_or_else(
-                    || "lock da curva VF não cabe nos limites da placa".to_string(),
-                )?;
+                // Erro detalhado (0.9.8): qual ponto impõe o
+                // piso/teto da faixa comum e qual a frequência
+                // mínima aceitável p/ achatar a partir daqui —
+                // mensagem genérica não ajuda a corrigir o lock.
+                let nivel = arredondar_dentro(menor, piso_run, teto_run)
+                    .ok_or_else(|| {
+                        let pos_piso = (i..j)
+                            .max_by_key(|&k| limites[k].0)
+                            .unwrap_or(i);
+                        let pos_teto = (i..j)
+                            .min_by_key(|&k| limites[k].1)
+                            .unwrap_or(i);
+                        format!(
+                            "lock da curva VF não cabe nos limites da placa: pedido {pedido} MHz nos pontos {}..{} ({}..{} mV), faixa comum {piso_run}..{teto_run} MHz — piso imposto pelo ponto {} (base {} MHz, piso {} MHz), teto pelo ponto {} (base {} MHz, teto {} MHz); frequência mínima aceitável p/ achatar aqui: {piso_run} MHz",
+                            ordenada[i].indice,
+                            ordenada[j - 1].indice,
+                            ordenada[i].tensao_mv,
+                            ordenada[j - 1].tensao_mv,
+                            ordenada[pos_piso].indice,
+                            ordenada[pos_piso].base_mhz,
+                            limites[pos_piso].0,
+                            ordenada[pos_teto].indice,
+                            ordenada[pos_teto].base_mhz,
+                            limites[pos_teto].1,
+                        )
+                    })?;
                 for alvo in &mut alvos[i..j] {
                     *alvo = nivel;
                 }
@@ -537,7 +560,18 @@ pub fn offsets_finais(
                 pedidos.push(Some(e.alvo_mhz));
             }
             None => {
-                alvos.push(ponto.base_mhz.saturating_add(core));
+                // Consistente com validar_curva (0.9.8): sem
+                // core offset, ponto não editado preserva o
+                // offset atual da placa (não volta à base
+                // calado). Com core offset, ele é o
+                // deslocamento uniforme explícito sobre a base
+                // — substitui offsets não editados, como o
+                // slider promete na página.
+                alvos.push(if core == 0 {
+                    ponto.atual_mhz()
+                } else {
+                    ponto.base_mhz.saturating_add(core)
+                });
                 pedidos.push(None);
             }
         }
@@ -985,6 +1019,120 @@ pub fn sanidade_pontos_vf(pontos: &[PontoVf], bits_mascara: u32) -> Result<(), S
     Ok(())
 }
 
+/// Leitura de volta da curva VF (0.9.8): o driver pode
+/// arredondar pontos extremos além de um passo mesmo tendo
+/// gravado a tabela. Divergência pontual pequena (≤ 2 passos)
+/// vira aviso detalhado em `Ok`; `Err` só quando nenhum ponto
+/// confirmou ou a divergência grande/ausência é maioria —
+/// sucesso fingido continua proibido.
+pub fn avaliar_leitura_volta_vf(
+    pedidos: &[(u16, i32)],
+    relidos: &[(u16, i32)],
+) -> Result<Vec<String>, String> {
+    if pedidos.is_empty() {
+        return Err("nenhum offset para conferir na leitura de volta".into());
+    }
+    let mut confirmados = 0usize;
+    let mut grandes: Vec<String> = Vec::new();
+    let mut avisos: Vec<String> = Vec::new();
+    for (indice, pedido) in pedidos {
+        match relidos.iter().find(|(i, _)| i == indice) {
+            Some((_, relido)) => {
+                let divergencia = (relido - pedido).abs();
+                if divergencia <= PASSO_MHZ {
+                    confirmados += 1;
+                } else if divergencia <= 2 * PASSO_MHZ {
+                    avisos.push(format!(
+                        "ponto {indice}: pedido {pedido:+} MHz, driver relido {relido:+} MHz (ajuste do driver)"
+                    ));
+                } else {
+                    grandes.push(format!(
+                        "ponto {indice}: pedido {pedido:+} MHz, relido {relido:+} MHz"
+                    ));
+                }
+            }
+            None => grandes.push(format!("ponto {indice}: sumiu na releitura")),
+        }
+    }
+    if confirmados == 0 && avisos.is_empty() {
+        return Err(format!(
+            "leitura de volta achou 0 de {} pontos VF confirmados — sucesso não confirmado ({})",
+            pedidos.len(),
+            grandes.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    if grandes.len() * 2 > pedidos.len() {
+        return Err(format!(
+            "leitura de volta divergiu forte em {} de {} pontos ({})",
+            grandes.len(),
+            pedidos.len(),
+            grandes.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    avisos.extend(grandes);
+    Ok(avisos)
+}
+
+/// Nota curta dos ajustes do driver na leitura de volta,
+/// para a linha de resultado (vazia quando não houve).
+pub fn resumir_avisos_volta(avisos: &[String]) -> String {
+    if avisos.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {} ponto(s) ajustado(s) pelo driver ({})",
+            avisos.len(),
+            avisos.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        )
+    }
+}
+
+/// Mensagem clara por classe de erro (0.9.8): sem privilégio
+/// (UAC), casamento NVAPI×NVML e layout V/F rejeitado são
+/// problemas diferentes e a tela diz qual é, sem esconder o
+/// erro cru do driver no fim.
+pub fn classificar_erro_tuning(erro: &str) -> String {
+    if erro_de_privilegio(erro) {
+        format!(
+            "sem privilégio de administrador (UAC) — o driver recusou a escrita; clique Aplicar de novo e aceite o UAC do helper elevado. Detalhe: {erro}"
+        )
+    } else if erro.contains("não casaram") || erro.contains("casamento") {
+        format!(
+            "casamento NVAPI×NVML falhou — escrita desabilitada p/ não escrever na GPU errada. Detalhe: {erro}"
+        )
+    } else if erro.contains("layout NVAPI") || erro.contains("layout suspeito") {
+        format!(
+            "leitura V/F rejeitada pelo layout da placa — curva só de leitura nesta sessão. Detalhe: {erro}"
+        )
+    } else {
+        erro.to_string()
+    }
+}
+
+/// Valida o clock do lock real NVML (0.9.8): faixa dura
+/// plausível e, quando a curva foi lida, dentro da amplitude
+/// dela (base mínima..máxima + teto de offset). Fora disso
+/// recusa antes de chamar o driver.
+pub fn validar_clock_lock(
+    mhz: i32,
+    faixa_curva: Option<(i32, i32)>,
+) -> Result<i32, String> {
+    if !(100..=6000).contains(&mhz) {
+        return Err(format!(
+            "clock de lock {mhz} MHz fora da faixa plausível 100..6000 MHz — nada travado"
+        ));
+    }
+    if let Some((min, max)) = faixa_curva {
+        let teto = max + OFFSET_MAX_MHZ;
+        if mhz < min || mhz > teto {
+            return Err(format!(
+                "clock de lock {mhz} MHz fora da curva lida da placa ({min}..{teto} MHz) — nada travado"
+            ));
+        }
+    }
+    Ok(arredondar_passo(mhz))
+}
+
 /// Caminho de DLL do driver só dentro do diretório de sistema
 /// (de `GetSystemDirectoryW`): nome precisa ser nome puro de
 /// DLL, sem separador nem `:` — nada de nome solto no PATH nem
@@ -1179,6 +1327,11 @@ pub struct CapacidadeEscrita {
     pub curva_fan: bool,
     /// Voltar o fan ao automático (só exige NVAPI presente).
     pub fan_automatico: bool,
+    /// Lock real de clock via NVML (0.9.8): símbolo presente
+    /// e escrita liberada. GeForce pode recusar na chamada —
+    /// o erro aparece, nunca sucesso fingido.
+    #[serde(default)]
+    pub clock_lock: bool,
 }
 
 /// Faixas e valores atuais lidos da placa (o que a página usa
@@ -1210,6 +1363,10 @@ pub struct EstadoTuning {
     pub fans: Vec<FanGpu>,
     /// Faixa agregada dos fans (o que todos alcançam).
     pub fan_faixa_pct: Option<(i32, i32)>,
+    /// Clock travado via NVML nesta sessão (MHz), quando o
+    /// helper confirmou; None = destravado/desconhecido.
+    #[serde(default)]
+    pub clock_travado_mhz: Option<i32>,
     /// Capacidade de escrita por controle (fail-closed).
     pub escrita: CapacidadeEscrita,
     /// Erros de leitura/capacidade por função (honesto, sem
@@ -1286,10 +1443,14 @@ impl LinhaResultado {
 pub struct PedidoHelper {
     pub token: String,
     pub seq: u64,
-    /// "aplicar" | "reset" | "fechar" | "ping"
+    /// "aplicar" | "reset" | "fechar" | "ping" |
+    /// "travar-clock" | "destravar-clock"
     pub acao: String,
     #[serde(default)]
     pub perfil: Option<PerfilTuning>,
+    /// Clock alvo do lock NVML (só em "travar-clock").
+    #[serde(default)]
+    pub clock_mhz: Option<i32>,
 }
 
 /// Resposta do helper: resultado pedido x aceito + estado
@@ -1332,7 +1493,13 @@ pub fn validar_pedido_helper(
                 .validado();
             Ok(Some(perfil))
         }
-        "reset" | "fechar" | "ping" => Ok(None),
+        "reset" | "fechar" | "ping" | "destravar-clock" => Ok(None),
+        "travar-clock" => {
+            // Revalida no helper: faixa dura antes do driver.
+            let mhz = pedido.clock_mhz.ok_or("travar-clock sem clock_mhz")?;
+            validar_clock_lock(mhz, None)?;
+            Ok(None)
+        }
         outra => Err(format!("acao desconhecida: {outra}")),
     }
 }
@@ -1374,6 +1541,16 @@ impl GerenciadorTuning {
     }
     pub fn reset(&self) -> ResultadoAplicar {
         self.aplicar(&PerfilTuning::padrao("padrão"))
+    }
+    pub fn travar_clock(&self, _mhz: i32) -> ResultadoAplicar {
+        ResultadoAplicar::novo(vec![LinhaResultado::erro(
+            "Lock de clock (NVML)",
+            "travar".into(),
+            "sem GPU NVIDIA neste sistema".into(),
+        )])
+    }
+    pub fn destravar_clock(&self) -> ResultadoAplicar {
+        self.travar_clock(0)
     }
     pub fn restaurar_ao_fechar(&self) {}
     pub fn tick_fan(&self) {}
@@ -1819,22 +1996,25 @@ mod win {
             let info_item = 68 + i * 24;
             let tipo = ler_u32(&info, info_item);
             let voltage_based = info[info_item + 4];
-            if tipo > 16 || voltage_based > 1 {
-                return Err(format!(
-                    "layout NVAPI suspeito: ponto VF {i} tipo {tipo} voltage_based {voltage_based} — escrita recusada"
-                ));
-            }
-            // Só pontos do núcleo editáveis; os demais domínios
-            // (memória etc.) nunca são escritos.
+            // Tolerante (0.9.8): ponto incomum/outro domínio é
+            // ignorado com log cru, sem abortar a curva inteira
+            // — ele nunca é escrito (RMW preserva o resto da
+            // tabela). Só pontos do núcleo editáveis entram.
             if tipo != 0 || voltage_based != 1 {
+                if tipo > 16 || voltage_based > 1 {
+                    crate::log(&format!(
+                        "tuning VF: ignorando ponto {i} incomum (tipo={tipo}, voltage_based={voltage_based})"
+                    ));
+                }
                 continue;
             }
             let item = 104 + i * 348;
             let tipo_status = ler_u32(&status, item);
             if tipo_status != 0 {
-                return Err(format!(
-                    "layout NVAPI suspeito: ponto VF {i} tipo no status {tipo_status} — escrita recusada"
+                crate::log(&format!(
+                    "tuning VF: ignorando ponto {i} com tipo no status {tipo_status} (não é núcleo editável)"
                 ));
+                continue;
             }
             let nominal_khz = ler_u32(&status, item + 4);
             let tensao_uv = ler_u32(&status, item + 8);
@@ -1855,6 +2035,13 @@ mod win {
                 || (tuple_tensao_uv != 0
                     && !(300_000..=1_500_000).contains(&tuple_tensao_uv))
             {
+                // Motivo exato no log antes de recusar: valor
+                // numérico implausível em ponto do núcleo pode
+                // ser layout deslocado — escrever com base no
+                // resto seria pior que só leitura.
+                crate::log(&format!(
+                    "tuning VF: ponto {i} implausível recusado (tipo={tipo}, voltage_based={voltage_based}, tipo_status={tipo_status}, tensao_uv={tensao_uv}, nominal_khz={nominal_khz}, base_khz={base_khz}, offset_khz={offset_khz}, tuple_tensao_uv={tuple_tensao_uv})"
+                ));
                 return Err(format!(
                     "layout NVAPI suspeito: ponto VF {i} tensão {tensao_uv} µV nominal {nominal_khz} kHz base {base_khz} kHz offset {offset_khz} kHz — escrita recusada"
                 ));
@@ -1875,13 +2062,15 @@ mod win {
     /// tabela inteira preservando type/rsvd, e lê de volta.
     /// Antes de escrever relê a curva e confere máscara e
     /// sanidade: layout mudado entre leitura e escrita recusa.
-    /// Leitura de volta incompleta (incl. 0 pontos) ou divergente
-    /// além do passo é erro, nunca "ok".
+    /// Leitura de volta: divergência pontual pequena vira
+    /// aviso (driver arredondou), 0 confirmados ou divergência
+    /// grande na maioria é erro, nunca "ok" fingido.
+    /// Devolve (aceitos relidos, avisos de ajuste do driver).
     fn escrever_offsets(
         nvapi: &Nvapi,
         mascara_esperada: [u32; 8],
         offsets: &[(u16, i32)],
-    ) -> Result<Vec<(u16, i32)>, String> {
+    ) -> Result<(Vec<(u16, i32)>, Vec<String>), String> {
         if offsets.is_empty() {
             return Err("nenhum offset para escrever".into());
         }
@@ -1924,46 +2113,21 @@ mod win {
             );
         }
         nvapi.chamar(ID_VF_SET_CONTROL, &mut control)?;
-        // Leitura de volta honesta: todos os pontos pedidos
-        // precisam reaparecer, dentro do passo do pedido.
+        // Leitura de volta honesta e tolerante (0.9.8).
         let curva = ler_curva(nvapi)
             .map_err(|e| format!("escrito, mas a leitura de volta falhou: {e}"))?;
-        let mut aceitos: Vec<(u16, i32)> = Vec::new();
-        let mut divergentes: Vec<String> = Vec::new();
-        for (indice, pedido) in offsets {
-            match curva.pontos.iter().find(|p| p.indice == *indice) {
-                Some(ponto) => {
-                    aceitos.push((*indice, ponto.offset_mhz));
-                    if (ponto.offset_mhz - pedido).abs() > PASSO_MHZ {
-                        divergentes.push(format!(
-                            "ponto {indice}: pedido {pedido:+} MHz, relido {:+} MHz",
-                            ponto.offset_mhz
-                        ));
-                    }
-                }
-                None => divergentes.push(format!("ponto {indice}: sumiu na releitura")),
-            }
-        }
-        if aceitos.is_empty() {
-            return Err(format!(
-                "leitura de volta achou 0 de {} pontos VF — sucesso não confirmado",
-                offsets.len()
-            ));
-        }
-        if !divergentes.is_empty() {
-            return Err(format!(
-                "leitura de volta divergiu em {} de {} pontos ({})",
-                divergentes.len(),
-                offsets.len(),
-                divergentes
+        let aceitos: Vec<(u16, i32)> = offsets
+            .iter()
+            .filter_map(|(indice, _)| {
+                curva
+                    .pontos
                     .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
-        }
-        Ok(aceitos)
+                    .find(|p| p.indice == *indice)
+                    .map(|p| (*indice, p.offset_mhz))
+            })
+            .collect();
+        let avisos = avaliar_leitura_volta_vf(offsets, &aceitos)?;
+        Ok((aceitos, avisos))
     }
 
     fn ler_tensao_mv(nvapi: &Nvapi) -> Option<u32> {
@@ -2472,6 +2636,45 @@ mod win {
                 Err(self.erro_texto(codigo))
             }
         }
+        /// Lock real de clock NVML (0.9.8, equivalente ao
+        /// Ctrl+L do Afterburner): símbolo presente?
+        fn tem_lock_clock(&self) -> bool {
+            simbolo::<unsafe extern "system" fn(usize, u32, u32) -> NvmlRet>(
+                self.modulo,
+                "nvmlDeviceSetGpuLockedClocks",
+            )
+            .is_some()
+                && simbolo::<unsafe extern "system" fn(usize) -> NvmlRet>(
+                    self.modulo,
+                    "nvmlDeviceResetGpuLockedClocks",
+                )
+                .is_some()
+        }
+        fn travar_clock(&self, min_mhz: u32, max_mhz: u32) -> Result<(), String> {
+            let f: unsafe extern "system" fn(usize, u32, u32) -> NvmlRet =
+                simbolo(self.modulo, "nvmlDeviceSetGpuLockedClocks")
+                    .ok_or("driver não expõe nvmlDeviceSetGpuLockedClocks")?;
+            let codigo = unsafe { f(self.aparelho, min_mhz, max_mhz) };
+            if codigo == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} (lock de clock NVML; GeForce pode recusar nesta placa/driver)",
+                    self.erro_texto(codigo)
+                ))
+            }
+        }
+        fn destravar_clock(&self) -> Result<(), String> {
+            let f: unsafe extern "system" fn(usize) -> NvmlRet =
+                simbolo(self.modulo, "nvmlDeviceResetGpuLockedClocks")
+                    .ok_or("driver não expõe nvmlDeviceResetGpuLockedClocks")?;
+            let codigo = unsafe { f(self.aparelho) };
+            if codigo == 0 {
+                Ok(())
+            } else {
+                Err(self.erro_texto(codigo))
+            }
+        }
         fn temp_c(&self) -> Option<f64> {
             let f: unsafe extern "system" fn(usize, u32, *mut u32) -> NvmlRet =
                 simbolo(self.modulo, "nvmlDeviceGetTemperature")?;
@@ -2649,6 +2852,8 @@ mod win {
         /// parcial com leitura de volta falha também restaurar.
         aplicado: bool,
         originais: Originais,
+        /// Clock travado via NVML nesta sessão (helper).
+        clock_travado: Option<i32>,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -2761,6 +2966,7 @@ mod win {
                     aviso_fan: None,
                     aplicado: false,
                     originais: Originais::default(),
+                    clock_travado: None,
                 }),
             }
         }
@@ -2781,9 +2987,10 @@ mod win {
                 return estado;
             }
             estado.disponivel = true;
+            estado.clock_travado_mhz = interno.clock_travado;
             let escrita_liberada = interno.escrita_desabilitada.is_none();
             if let Some(motivo) = &interno.escrita_desabilitada {
-                estado.avisos.push(motivo.clone());
+                estado.avisos.push(classificar_erro_tuning(motivo));
             }
             let mut temp_legivel = false;
             if let Some(nvml) = &interno.nvml {
@@ -2816,6 +3023,14 @@ mod win {
                     escrita_liberada && estado.mem_offset_faixa.is_some();
                 estado.escrita.power_limit =
                     escrita_liberada && estado.power_limit_faixa_pct.is_some();
+                estado.escrita.clock_lock =
+                    escrita_liberada && nvml.tem_lock_clock();
+                if escrita_liberada && !nvml.tem_lock_clock() {
+                    estado.avisos.push(
+                        "lock real de clock: driver não expõe nvmlDeviceSetGpuLockedClocks — botão desabilitado"
+                            .into(),
+                    );
+                }
             } else {
                 estado.avisos.push(
                     "NVML indisponível: memória, power limit, temp limit e temperatura do failsafe fora"
@@ -2834,7 +3049,10 @@ mod win {
                         estado.escrita.curva_vf = escrita_liberada;
                         estado.escrita.core_offset = escrita_liberada;
                     }
-                    Err(e) => estado.avisos.push(format!("curva VF: {e}")),
+                    Err(e) => estado.avisos.push(format!(
+                        "curva VF só de leitura — {}",
+                        classificar_erro_tuning(&e)
+                    )),
                 }
                 estado.tensao_mv = ler_tensao_mv(nvapi);
                 match ler_fans(nvapi) {
@@ -2919,6 +3137,10 @@ mod win {
                         if estado.temp_limit_c.is_none() {
                             estado.temp_limit_c = helper_estado.temp_limit_c;
                         }
+                        // Clock travado mora no helper: o estado
+                        // dele manda (travar/destravar/reset).
+                        estado.clock_travado_mhz =
+                            helper_estado.clock_travado_mhz;
                     }
                 }
                 if self.helper_ativo() {
@@ -2954,6 +3176,7 @@ mod win {
             &self,
             acao: &str,
             perfil: Option<PerfilTuning>,
+            clock_mhz: Option<i32>,
         ) -> Result<RespostaHelper, String> {
             let mut guard = self
                 .helper
@@ -2970,6 +3193,7 @@ mod win {
                 seq,
                 acao: acao.to_string(),
                 perfil,
+                clock_mhz,
             };
             escrever_json_atomico(&cliente.dir.join("pedido.json"), &pedido)?;
             let _ = std::fs::write(cliente.dir.join("heartbeat.txt"), seq.to_string());
@@ -3010,7 +3234,16 @@ mod win {
             acao: &str,
             perfil: Option<PerfilTuning>,
         ) -> ResultadoAplicar {
-            match self.enviar_helper(acao, perfil) {
+            self.aplicar_via_helper_clock(acao, perfil, None)
+        }
+
+        fn aplicar_via_helper_clock(
+            &self,
+            acao: &str,
+            perfil: Option<PerfilTuning>,
+            clock_mhz: Option<i32>,
+        ) -> ResultadoAplicar {
+            match self.enviar_helper(acao, perfil, clock_mhz) {
                 Ok(resposta) => {
                     if let Some(erro) = resposta.erro {
                         ResultadoAplicar::novo(vec![LinhaResultado::erro(
@@ -3061,6 +3294,128 @@ mod win {
             }
         }
 
+        /// Lock real de clock NVML (0.9.8): min=max no ponto
+        /// escolhido, pelo helper elevado (UAC uma vez).
+        /// Destrava no Reset, ao fechar (salvo manter ao
+        /// fechar) e se o app sumir (heartbeat do helper).
+        pub fn travar_clock(&self, mhz: i32) -> ResultadoAplicar {
+            if self.local {
+                self.travar_clock_local(mhz)
+            } else {
+                self.aplicar_via_helper_clock(
+                    "travar-clock",
+                    None,
+                    Some(mhz),
+                )
+            }
+        }
+
+        pub fn destravar_clock(&self) -> ResultadoAplicar {
+            if self.local {
+                self.destravar_clock_local(true)
+            } else {
+                self.aplicar_via_helper("destravar-clock", None)
+            }
+        }
+
+        fn travar_clock_local(&self, mhz: i32) -> ResultadoAplicar {
+            let pedido = format!("travar clock em {mhz} MHz (min=max, NVML)");
+            let mut interno = self.travar();
+            if let Some(motivo) = &interno.escrita_desabilitada {
+                return ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                    "Lock de clock (NVML)",
+                    pedido,
+                    classificar_erro_tuning(motivo),
+                )]);
+            }
+            // Faixa da curva lida quando houver NVAPI; sem ela,
+            // só a faixa dura de validar_clock_lock.
+            let faixa_curva = interno.nvapi.as_ref().and_then(|nvapi| {
+                ler_curva(nvapi).ok().and_then(|curva| {
+                    let min = curva.pontos.iter().map(|p| p.base_mhz).min()?;
+                    let max = curva.pontos.iter().map(|p| p.base_mhz).max()?;
+                    Some((min, max))
+                })
+            });
+            let alvo = match validar_clock_lock(mhz, faixa_curva) {
+                Ok(alvo) => alvo,
+                Err(e) => {
+                    return ResultadoAplicar::novo(vec![
+                        LinhaResultado::erro("Lock de clock (NVML)", pedido, e),
+                    ])
+                }
+            };
+            let Some(nvml) = &interno.nvml else {
+                return ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                    "Lock de clock (NVML)",
+                    pedido,
+                    "NVML indisponível — clock não travado".into(),
+                )]);
+            };
+            match nvml.travar_clock(alvo as u32, alvo as u32) {
+                Ok(()) => {
+                    interno.clock_travado = Some(alvo);
+                    interno.aplicado = true;
+                    crate::log(&format!(
+                        "tuning lock de clock NVML travado em {alvo} MHz"
+                    ));
+                    ResultadoAplicar::novo(vec![LinhaResultado::ok(
+                        "Lock de clock (NVML)",
+                        pedido,
+                        format!(
+                            "driver aceitou travar em {alvo} MHz (NVML não expõe leitura de volta do lock); destrava no Reset/fechar"
+                        ),
+                    )])
+                }
+                Err(e) => ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                    "Lock de clock (NVML)",
+                    pedido,
+                    classificar_erro_tuning(&e),
+                )]),
+            }
+        }
+
+        /// `forcar` = botão Destravar: chama o Reset do NVML
+        /// mesmo sem lock conhecido nesta sessão (sobra de
+        /// sessão que caiu). Sem forçar, só destrava o que
+        /// esta sessão travou.
+        fn destravar_clock_local(&self, forcar: bool) -> ResultadoAplicar {
+            let pedido = "destravar clock (NVML)".to_string();
+            let mut interno = self.travar();
+            if interno.clock_travado.is_none() && !forcar {
+                return ResultadoAplicar::novo(vec![]);
+            }
+            let estava = interno.clock_travado;
+            let Some(nvml) = &interno.nvml else {
+                return ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                    "Lock de clock (NVML)",
+                    pedido,
+                    "NVML indisponível — não consegui destravar o clock".into(),
+                )]);
+            };
+            match nvml.destravar_clock() {
+                Ok(()) => {
+                    interno.clock_travado = None;
+                    crate::log("tuning lock de clock NVML destravado");
+                    ResultadoAplicar::novo(vec![LinhaResultado::ok(
+                        "Lock de clock (NVML)",
+                        pedido,
+                        match estava {
+                            Some(mhz) => {
+                                format!("clock destravado (estava em {mhz} MHz)")
+                            }
+                            None => "clock destravado (nenhum lock conhecido nesta sessão)".into(),
+                        },
+                    )])
+                }
+                Err(e) => ResultadoAplicar::novo(vec![LinhaResultado::erro(
+                    "Lock de clock (NVML)",
+                    pedido,
+                    classificar_erro_tuning(&e),
+                )]),
+            }
+        }
+
         fn aplicar_modo(
             &self,
             perfil: &PerfilTuning,
@@ -3081,6 +3436,7 @@ mod win {
                 aviso_fan,
                 aplicado,
                 originais,
+                clock_travado,
                 ..
             } = &mut *guard;
             let mut linhas: Vec<LinhaResultado> = Vec::new();
@@ -3122,14 +3478,15 @@ mod win {
                                 );
                                 *aplicado = true;
                                 match escrever_offsets(nvapi, curva.mascara, &offsets) {
-                                    Ok(aceitos) => {
+                                    Ok((aceitos, avisos)) => {
                                         originais.offsets_vf = None;
                                         linhas.push(LinhaResultado::ok(
                                             "Curva VF / núcleo",
                                             pedido,
                                             format!(
-                                                "offsets originais relidos ({} pontos)",
-                                                aceitos.len()
+                                                "offsets originais relidos ({} pontos){}",
+                                                aceitos.len(),
+                                                resumir_avisos_volta(&avisos)
                                             ),
                                         ));
                                     }
@@ -3188,13 +3545,14 @@ mod win {
                                             curva.mascara,
                                             &finais.offsets,
                                         ) {
-                                            Ok(aceitos) => linhas.push(
+                                            Ok((aceitos, avisos)) => linhas.push(
                                                 LinhaResultado::ok(
                                                     "Curva VF / núcleo",
                                                     pedido,
                                                     format!(
-                                                        "curva relida como pedida ({} pontos)",
-                                                        aceitos.len()
+                                                        "curva relida como pedida ({} pontos){}",
+                                                        aceitos.len(),
+                                                        resumir_avisos_volta(&avisos)
                                                     ),
                                                 ),
                                             ),
@@ -3966,6 +4324,50 @@ mod win {
                 }
             }
 
+            // Lock real de clock (0.9.8): Reset/fechar sempre
+            // destravam o que esta sessão travou — nunca deixar
+            // clock travado ao sair sem aviso (erro vira linha).
+            if modo != ModoAplicar::Aplicar {
+                if let Some(mhz) = *clock_travado {
+                    let pedido =
+                        format!("destravar clock (estava travado em {mhz} MHz)");
+                    match nvml.as_ref().map(|n| n.destravar_clock()) {
+                        Some(Ok(())) => {
+                            *clock_travado = None;
+                            crate::log(
+                                "tuning lock de clock NVML destravado (reset/fechar)",
+                            );
+                            linhas.push(LinhaResultado::ok(
+                                "Lock de clock (NVML)",
+                                pedido,
+                                "clock destravado".into(),
+                            ));
+                        }
+                        Some(Err(e)) => linhas.push(LinhaResultado::erro(
+                            "Lock de clock (NVML)",
+                            pedido,
+                            format!(
+                                "ATENÇÃO: clock pode seguir travado em {mhz} MHz — {}",
+                                classificar_erro_tuning(&e)
+                            ),
+                        )),
+                        None => linhas.push(LinhaResultado::erro(
+                            "Lock de clock (NVML)",
+                            pedido,
+                            format!(
+                                "ATENÇÃO: NVML indisponível e o clock pode seguir travado em {mhz} MHz"
+                            ),
+                        )),
+                    }
+                }
+            }
+            // Mensagens claras por classe (0.9.8) em toda linha
+            // de erro: privilégio × casamento × layout.
+            for linha in &mut linhas {
+                if let Some(erro) = &linha.erro {
+                    linha.erro = Some(classificar_erro_tuning(erro));
+                }
+            }
             let resultado = ResultadoAplicar::novo(linhas);
             if modo == ModoAplicar::Reset {
                 if resultado.tudo_ok {
@@ -4163,11 +4565,18 @@ mod win {
                 }
                 return;
             }
-            let (aplicado, modo_fan) = {
+            let (aplicado, modo_fan, clock_travado) = {
                 let interno = self.travar();
-                (interno.aplicado, interno.modo_fan.clone())
+                (
+                    interno.aplicado,
+                    interno.modo_fan.clone(),
+                    interno.clock_travado,
+                )
             };
-            if !aplicado && modo_fan == ModoFan::Automatico {
+            if !aplicado
+                && modo_fan == ModoFan::Automatico
+                && clock_travado.is_none()
+            {
                 return;
             }
             crate::log("tuning: restaurando o que foi mexido ao fechar");
@@ -4401,6 +4810,12 @@ mod win {
                                     .as_ref()
                                     .map(|p| gerenciador.aplicar(p)),
                                 "reset" => Some(gerenciador.reset()),
+                                "travar-clock" => pedido
+                                    .clock_mhz
+                                    .map(|mhz| gerenciador.travar_clock(mhz)),
+                                "destravar-clock" => {
+                                    Some(gerenciador.destravar_clock())
+                                }
                                 "fechar" => {
                                     gerenciador.restaurar_ao_fechar();
                                     None
@@ -4491,6 +4906,7 @@ mod testes {
             seq: 2,
             acao: "aplicar".into(),
             perfil: Some(perfil),
+            clock_mhz: None,
         };
         let validado = validar_pedido_helper(&pedido, "abc", 1)
             .unwrap()
@@ -4601,6 +5017,97 @@ mod testes {
             .offsets
             .iter()
             .all(|(_, offset)| offset.abs() <= OFFSET_MAX_MHZ));
+    }
+
+    #[test]
+    fn lock_impossivel_mostra_ponto_faixa_e_minimo() {
+        // Amplitude maior que 2000 MHz: achatar tudo num nível
+        // baixo não cabe (piso do ponto alto > teto do baixo).
+        let curva: Vec<PontoVf> = (0..10)
+            .map(|i| PontoVf {
+                indice: i as u16,
+                tensao_mv: 700 + i as u32 * 50,
+                base_mhz: 1000 + i as i32 * 300,
+                offset_mhz: 0,
+            })
+            .collect();
+        let erro = achatar_a_partir_de(&curva, 0, 1200).unwrap_err();
+        assert!(erro.contains("faixa comum"), "{erro}");
+        assert!(erro.contains("piso imposto pelo ponto"), "{erro}");
+        assert!(erro.contains("frequência mínima aceitável"), "{erro}");
+    }
+
+    #[test]
+    fn offsets_sem_core_preservam_offset_atual() {
+        // 2.4: core=0, ponto não editado mantém o offset que
+        // já está na placa; com core, deslocamento sobre a base.
+        let mut curva = curva_exemplo();
+        curva[3].offset_mhz = 120;
+        let finais = offsets_finais(&curva, &[], 0).unwrap();
+        assert_eq!(finais.offsets[3], (3, 120));
+        let finais = offsets_finais(&curva, &[], 100).unwrap();
+        assert_eq!(finais.offsets[3].1, 105); // base+100 arredondado
+    }
+
+    #[test]
+    fn leitura_volta_tolerante_a_ajuste_do_driver() {
+        // 2.5: divergência de 2 passos em 1 de 4 = aviso Ok;
+        // 0 confirmados = Err; maioria divergente forte = Err.
+        let pedidos = vec![(0, 0), (1, 100), (2, 100), (3, 100)];
+        let relidos = vec![(0, 0), (1, 100), (2, 130), (3, 100)];
+        let avisos = avaliar_leitura_volta_vf(&pedidos, &relidos).unwrap();
+        assert_eq!(avisos.len(), 1);
+        assert!(avisos[0].contains("ponto 2"));
+        assert!(avaliar_leitura_volta_vf(&pedidos, &[]).is_err());
+        let relidos_ruins = vec![(0, 500), (1, 600), (2, 700), (3, 100)];
+        assert!(avaliar_leitura_volta_vf(&pedidos, &relidos_ruins).is_err());
+        // Um ponto sumido entre muitos confirmados: aviso.
+        let relidos_falta = vec![(0, 0), (1, 100), (3, 100)];
+        assert_eq!(
+            avaliar_leitura_volta_vf(&pedidos, &relidos_falta)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn erro_classificado_por_classe() {
+        assert!(classificar_erro_tuning(
+            "driver recusou: NVAPI_INVALID_USER_PRIVILEGE (código -137)"
+        )
+        .starts_with("sem privilégio de administrador (UAC)"));
+        assert!(classificar_erro_tuning(
+            "NVAPI e NVML não casaram na mesma GPU"
+        )
+        .starts_with("casamento NVAPI×NVML falhou"));
+        assert!(classificar_erro_tuning(
+            "layout NVAPI suspeito: ponto VF 3"
+        )
+        .starts_with("leitura V/F rejeitada pelo layout da placa"));
+        assert_eq!(classificar_erro_tuning("outro erro"), "outro erro");
+    }
+
+    #[test]
+    fn clock_lock_validado_contra_curva() {
+        assert_eq!(validar_clock_lock(2700, Some((1000, 3000))).unwrap(), 2700);
+        assert!(validar_clock_lock(500, Some((1000, 3000))).is_err());
+        assert!(validar_clock_lock(4500, Some((1000, 3000))).is_err());
+        assert!(validar_clock_lock(50, None).is_err());
+        // Pedido do helper revalidado lá também.
+        let pedido = PedidoHelper {
+            token: "t".into(),
+            seq: 1,
+            acao: "travar-clock".into(),
+            perfil: None,
+            clock_mhz: Some(2700),
+        };
+        assert!(validar_pedido_helper(&pedido, "t", 0).is_ok());
+        let pedido_ruim = PedidoHelper {
+            clock_mhz: Some(99999),
+            ..pedido
+        };
+        assert!(validar_pedido_helper(&pedido_ruim, "t", 0).is_err());
     }
 
     #[test]
