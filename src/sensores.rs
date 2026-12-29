@@ -1072,6 +1072,7 @@ pub const PAWNIO_ARQUIVO: &str = "PawnIO_setup.exe";
 pub fn arquivo_sessao_permitido(nome: &str) -> bool {
     nome == crate::overlay::PRESENTMON_ARQUIVO
         || nome == PAWNIO_ARQUIVO
+        || nome == crate::tuning_cpu::INTELMSR_ARQUIVO
         || crate::sensores_hashes::ARQUIVOS_SENSORES
             .iter()
             .any(|(esperado, _, _)| *esperado == nome)
@@ -1358,6 +1359,11 @@ mod win {
     /// 2.6.1 sem modificação; hash fixado e conferido na extração.
     pub const PRESENTMON: &[u8] =
         include_bytes!("../terceiros/PresentMon-2.6.1-x64.exe");
+    /// Módulo oficial assinado IntelMSR (PawnIO.Modules 0.2.12,
+    /// LGPL-2.1) com escrita MSR whitelistada (0x150/0x610);
+    /// o da LibreHardwareMonitorLib é antigo e só leitura.
+    pub const INTELMSR: &[u8] =
+        include_bytes!("../terceiros/IntelMSR.bin");
 
     #[derive(Debug, Clone, Serialize)]
     pub struct EstadoCompartilhado {
@@ -1375,6 +1381,8 @@ mod win {
         /// Último resultado de comando de fan (página Fans).
         pub fan_aviso: Option<String>,
         pub fan_aviso_erro: bool,
+        /// Tuning CPU estilo ThrottleStop (0.9.12).
+        pub cpu_tuning: Option<crate::tuning_cpu::EstadoCpu>,
         pub overlay: OverlayVisivel,
         /// Quadros da captura (não vai para a página; só o resumo).
         #[serde(skip)]
@@ -1396,6 +1404,7 @@ mod win {
                 estatisticas: EstatisticasSensores::nova(),
                 fan_aviso: None,
                 fan_aviso_erro: false,
+                cpu_tuning: None,
                 overlay: OverlayVisivel::default(),
                 captura: None,
             }
@@ -1419,6 +1428,9 @@ mod win {
             id: String,
         },
         FanAutoTodos,
+        CpuLer,
+        CpuAplicar(crate::tuning_cpu::PedidoCpu),
+        CpuReset,
         /// Encerra e confirma quando terminou: fechar a janela
         /// espera a restauração dos fans + "parar" saírem pelo
         /// pipe antes de o processo morrer.
@@ -1488,6 +1500,15 @@ mod win {
         }
         pub fn fan_auto_todos(&self) {
             let _ = self.tx.send(Comando::FanAutoTodos);
+        }
+        pub fn cpu_ler(&self) {
+            let _ = self.tx.send(Comando::CpuLer);
+        }
+        pub fn cpu_aplicar(&self, pedido: crate::tuning_cpu::PedidoCpu) {
+            let _ = self.tx.send(Comando::CpuAplicar(pedido));
+        }
+        pub fn cpu_reset(&self) {
+            let _ = self.tx.send(Comando::CpuReset);
         }
         /// Zera Mín/Máx/Média da sessão (botão na página
         /// Sensores). O quadro atual também perde as estatísticas
@@ -2177,6 +2198,14 @@ mod win {
                 crate::overlay::PRESENTMON_SHA256,
             )?;
             pasta.arquivos.push(presentmon);
+            let caminho = pasta.caminho.clone();
+            let intelmsr = extrair_arquivo_travado(
+                &caminho,
+                crate::tuning_cpu::INTELMSR_ARQUIVO,
+                INTELMSR,
+                crate::tuning_cpu::INTELMSR_SHA256,
+            )?;
+            pasta.arquivos.push(intelmsr);
             conferir_whitelist(&mut pasta, false)?;
             pasta.conferir_todos()?;
             Ok(())
@@ -3868,6 +3897,28 @@ mod win {
             }
             return;
         }
+        if let Some(cpu) = crate::tuning_cpu::mensagem_cpu(texto) {
+            sessao.ultimo_sinal_ms = sessao.agora_ms();
+            crate::log(&format!(
+                "tuning cpu: msr_ok={} core={:?} cache={:?} igpu={:?} \
+                 pl1={:?} pl2={:?} travado={} aplicado={} msg={:?}",
+                cpu.msr_ok, cpu.core_mv, cpu.cache_mv, cpu.igpu_mv,
+                cpu.pl1_w, cpu.pl2_w, cpu.undervolt_travado,
+                cpu.aplicado, cpu.mensagem
+            ));
+            if let Ok(mut comp) = estado.lock() {
+                // Erro solto não apaga a última leitura boa.
+                if cpu.mensagem_erro {
+                    let mut atual = comp.cpu_tuning.take().unwrap_or_default();
+                    atual.mensagem = cpu.mensagem;
+                    atual.mensagem_erro = true;
+                    comp.cpu_tuning = Some(atual);
+                } else {
+                    comp.cpu_tuning = Some(cpu);
+                }
+            }
+            return;
+        }
         if let Some(candidatos) = validar_candidatos(texto) {
             let agora = sessao.agora_ms();
             sessao.ultimo_sinal_ms = agora;
@@ -4268,6 +4319,35 @@ mod win {
         }
     }
 
+    /// Tuning CPU (0.9.12): comando vai pelo mesmo pipe, com o
+    /// componente de pé (sensores ou overlay — um UAC só). Sem
+    /// componente, a página recebe o motivo, nada é comandado.
+    fn enviar_cpu(
+        estado: &Arc<Mutex<EstadoCompartilhado>>,
+        sessao: &mut Option<Sessao>,
+        linha: String,
+    ) {
+        match sessao.as_mut() {
+            Some(atual) => {
+                escrever_pipe(atual.pipe_comandos, linha.as_bytes());
+            }
+            None => {
+                if let Ok(mut comp) = estado.lock() {
+                    let mut cpu =
+                        comp.cpu_tuning.take().unwrap_or_default();
+                    cpu.mensagem = Some(
+                        "Ative os sensores completos (um UAC só) para \
+                         ler/aplicar o Tuning CPU — é o mesmo \
+                         componente elevado."
+                            .into(),
+                    );
+                    cpu.mensagem_erro = true;
+                    comp.cpu_tuning = Some(cpu);
+                }
+            }
+        }
+    }
+
     fn thread_gerenciador(
         rx: Receiver<Comando>,
         estado: Arc<Mutex<EstadoCompartilhado>>,
@@ -4493,6 +4573,37 @@ mod win {
                                 atual.pipe_comandos,
                                 COMANDO_FAN_AUTO_TODOS.as_bytes(),
                             );
+                        }
+                    }
+                }
+                Some(Comando::CpuLer) => {
+                    enviar_cpu(&estado, &mut sessao,
+                        crate::tuning_cpu::montar_comando_cpu_ler());
+                }
+                Some(Comando::CpuReset) => {
+                    crate::log("tuning cpu: reset pedido");
+                    enviar_cpu(&estado, &mut sessao,
+                        crate::tuning_cpu::montar_comando_cpu_reset());
+                }
+                Some(Comando::CpuAplicar(pedido)) => {
+                    match crate::tuning_cpu::montar_comando_cpu_aplicar(pedido) {
+                        Ok(linha) => {
+                            crate::log(&format!(
+                                "tuning cpu: aplicando core {} mV, cache {} mV, \
+                                 igpu {} mV, PL1 {:.1} W, PL2 {:.1} W",
+                                pedido.core_mv, pedido.cache_mv,
+                                pedido.igpu_mv, pedido.pl1_w, pedido.pl2_w
+                            ));
+                            enviar_cpu(&estado, &mut sessao, linha);
+                        }
+                        Err(erro) => {
+                            if let Ok(mut comp) = estado.lock() {
+                                let mut atual =
+                                    comp.cpu_tuning.take().unwrap_or_default();
+                                atual.mensagem = Some(erro);
+                                atual.mensagem_erro = true;
+                                comp.cpu_tuning = Some(atual);
+                            }
                         }
                     }
                 }

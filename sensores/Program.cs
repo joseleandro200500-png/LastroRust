@@ -747,6 +747,9 @@ namespace LastroSensores
             if (!string.IsNullOrEmpty(_presentmonPath))
                 _presentmonPath = NormalizarCaminho(_presentmonPath);
 
+            TuningCpu.Log = Log;
+            TuningCpu.Enviar = Enviar;
+            TuningCpu.JsonTexto = JsonTexto;
             Log("componente elevado iniciado (pai=" + _pai +
                 ", sensores=" + _querSensores + ", overlay=" + _querOverlay + ")");
             try
@@ -820,6 +823,8 @@ namespace LastroSensores
                                 switch (cmd)
                                 {
                                     case "parar":
+                                        TuningCpu.Restaurar(
+                                            "comando parar do app");
                                         RestaurarTodosFans(
                                             "comando parar do app", 4000);
                                         _parar = true;
@@ -866,6 +871,38 @@ namespace LastroSensores
                                         }
                                         break;
                                     }
+                                    case "cpu-ler":
+                                        TuningCpu.Ler(_pastaSessao);
+                                        break;
+                                    case "cpu-reset":
+                                        TuningCpu.Reset(_pastaSessao);
+                                        break;
+                                    case "cpu-aplicar":
+                                    {
+                                        double core, cache, igpu, pl1, pl2;
+                                        if (CampoNumero(comando,
+                                                "core_mv", out core) &&
+                                            CampoNumero(comando,
+                                                "cache_mv", out cache) &&
+                                            CampoNumero(comando,
+                                                "igpu_mv", out igpu) &&
+                                            CampoNumero(comando,
+                                                "pl1_w", out pl1) &&
+                                            CampoNumero(comando,
+                                                "pl2_w", out pl2))
+                                        {
+                                            TuningCpu.Aplicar(
+                                                _pastaSessao, core,
+                                                cache, igpu, pl1, pl2);
+                                        }
+                                        else
+                                        {
+                                            Log("tuning cpu: comando " +
+                                                "sem campos válidos " +
+                                                "recusado");
+                                        }
+                                        break;
+                                    }
                                     case "reiniciar_sensores":
                                         RestaurarTodosFans(
                                             "reinício dos sensores", 4000);
@@ -907,6 +944,8 @@ namespace LastroSensores
                                         bool ligado = (bool)ligadoValor;
                                         if (!ligado)
                                         {
+                                            TuningCpu.Restaurar(
+                                                "sensores desligados");
                                             RestaurarTodosFans(
                                                 "sensores desligados", 4000);
                                         }
@@ -947,6 +986,8 @@ namespace LastroSensores
                         // mande voltar ao automático depois — volta
                         // agora, antes de encerrar (com prazo total:
                         // escrita pendurada não bloqueia a saída).
+                        TuningCpu.Restaurar(
+                            "pipe de comandos fechado");
                         RestaurarTodosFans(
                             "pipe de comandos fechado", 4000);
                         _parar = true;
@@ -1035,6 +1076,7 @@ namespace LastroSensores
                     _parar = true;
                     // Prazo total curto: fan pendurado em manual é
                     // logado, mas não bloqueia o encerramento.
+                    TuningCpu.Restaurar("encerrando o componente");
                     RestaurarTodosFans("encerrando o componente", 4000);
                     // Dá tempo de o overlay matar o PresentMon e
                     // encerrar a sessão ETW antes de sair.

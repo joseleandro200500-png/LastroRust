@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.11 — Edição Leandro
+# Lastro Rust 0.9.12 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,24 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.12 — Tuning CPU estilo ThrottleStop
+
+Página nova **Tuning CPU**: undervolt FIVR (Core/Cache/iGPU,
+0 a -150 mV) e limites PL1/PL2 em processador **Intel**, pelo
+módulo oficial assinado `IntelMSR` dos PawnIO.Modules 0.2.12
+(LGPL-2.1, embutido sem modificação, hash conferido) carregado
+no driver PawnIO pelo mesmo componente elevado (um UAC só).
+A whitelist do módulo só escreve OC mailbox (0x150) e package
+power limit (0x610) — é exatamente o que a página escreve, com
+confirmação, leitura de volta pedido×aceito, originais
+guardados e restauração no Reset/fechar/desativar. Se a BIOS
+travou o undervolt (proteção Plundervolt), a leitura de volta
+zerada denuncia e a página diz "travado pela BIOS". Speed
+Shift EPP, BD PROCHOT e desligar turbo não estão na whitelist
+do módulo: ficam fora, declarados. Em **AMD** a página é
+honesta: ThrottleStop não se aplica, Curve Optimizer/PBO é na
+BIOS, nenhuma escrita inventada. Nada é reaplicado ao abrir.
 
 ## Novidades da 0.9.11 — quarentena de sensores tenta de novo
 

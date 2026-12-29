@@ -63,6 +63,18 @@ interface IOCTL) e GNU LGPL v2.1 (módulos/biblioteca de usuário).
 O PawnIO é compartilhado com outros programas; desinstalar o
 Lastro Rust não o remove.
 
+Módulo `IntelMSR.bin` da release oficial **0.2.12** dos
+PawnIO.Modules (LGPL-2.1), embutido sem modificação em
+`terceiros/IntelMSR.bin`, 5.452 bytes, SHA-256
+`30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12`
+(zip oficial `release_0_2_12.zip` SHA-256
+`09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d`).
+É ele que a página Tuning CPU carrega no driver para ler MSRs
+Intel e escrever só a whitelist do módulo (OC mailbox 0x150 e
+package power limit 0x610); hash conferido antes de carregar.
+Texto da licença em `licencas/PawnIO-Modulos-COPYING.txt` e
+`licencas/LGPL-2.1.txt`; fonte no repositório acima.
+
 ## PresentMon 2.6.1 — MIT
 
 Ferramenta oficial da Intel para medir quadros de aplicações via

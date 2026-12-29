@@ -426,6 +426,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <button data-pagina="sensores" title="Sensores"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4"/></svg><span>Sensores</span></button>
   <button data-pagina="fans" title="Fans"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M12 10c-1-3 .5-6 3.5-6C17 7 15 10 12 10ZM14 12c3-1 6 .5 6 3.5C17 17 14 15 14 12ZM12 14c1 3-.5 6-3.5 6C7 17 9 14 12 14ZM10 12c-3 1-6-.5-6-3.5C7 7 10 9 10 12Z"/></svg><span>Fans</span></button>
   <button data-pagina="tuning" title="Tuning GPU"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c4-9 8-11 16-11"/><path d="M4 21h16"/><circle cx="9" cy="13.5" r="1.6"/><circle cx="15" cy="8.5" r="1.6"/></svg><span>Tuning GPU</span></button>
+  <button data-pagina="tuning-cpu" title="Tuning CPU"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><path d="M9.5 15.5 12 9l2.5 6.5"/></svg><span>Tuning CPU</span></button>
   <button data-pagina="overlay" title="Overlay"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M7 15l3-4 2.5 2.5L15 10l2 3"/></svg><span>Overlay</span></button>
   <button data-pagina="pecas" title="Peças"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/></svg><span>Peças</span></button>
   <button data-pagina="energia" title="Energia"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5Z"/></svg><span>Energia</span></button>
@@ -766,6 +767,65 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   </section>
 
   <!-- OVERLAY -->
+  <!-- TUNING CPU -->
+  <section class="pagina" id="pg-tuning-cpu">
+    <h1>Tuning CPU</h1>
+    <p class="descricao">Funções estilo ThrottleStop, recriadas do nosso jeito:
+      undervolt FIVR (Core/Cache/iGPU) e limites de potência PL1/PL2 em
+      processador <b>Intel</b>, pelo módulo oficial assinado do PawnIO —
+      só no teu clique, com leitura de volta e restauração ao fechar.</p>
+    <div class="cartao">
+      <div class="rotulo">Processador</div>
+      <div class="valor" style="font-size:20px" id="tc-nome">lendo…</div>
+      <div class="detalhe" id="tc-estado" style="font-size:13.5px;white-space:pre-line">…</div>
+      <div class="linha-botoes">
+        <button class="acao" id="tc-ativar">Ativar sensores completos</button>
+        <button class="acao secundario" id="tc-ler">Reler da CPU</button>
+      </div>
+    </div>
+    <div class="cartao" id="tc-controles" style="margin-top:14px">
+      <div class="rotulo">Undervolt FIVR (offset de tensão)</div>
+      <div class="fan-linha"><span style="min-width:110px">CPU Core</span>
+        <input type="range" id="tc-core" min="-150" max="0" step="5" value="0">
+        <b id="tc-core-valor">0 mV</b></div>
+      <div class="fan-linha"><span style="min-width:110px">CPU Cache</span>
+        <input type="range" id="tc-cache" min="-150" max="0" step="5" value="0">
+        <b id="tc-cache-valor">0 mV</b></div>
+      <div class="fan-linha"><span style="min-width:110px">iGPU</span>
+        <input type="range" id="tc-igpu" min="-150" max="0" step="5" value="0">
+        <b id="tc-igpu-valor">0 mV</b></div>
+      <div class="rotulo" style="margin-top:18px">Limites de potência do pacote</div>
+      <div class="fan-linha"><span style="min-width:110px">PL1 (sustentado)</span>
+        <input type="range" id="tc-pl1" min="5" max="65" step="1" value="15">
+        <b id="tc-pl1-valor">15 W</b></div>
+      <div class="fan-linha"><span style="min-width:110px">PL2 (turbo curto)</span>
+        <input type="range" id="tc-pl2" min="5" max="95" step="1" value="25">
+        <b id="tc-pl2-valor">25 W</b></div>
+      <div class="linha-botoes">
+        <button class="acao" id="tc-aplicar">Aplicar</button>
+        <button class="acao secundario" id="tc-reset">Reset — valores originais</button>
+      </div>
+      <div class="fan-aviso" style="display:block">⚠ Undervolt demais pode
+        travar ou reiniciar o PC — sem dano permanente: reiniciou, voltou ao
+        padrão. Comece com <b>-50 mV</b> em Core e Cache iguais, use o PC,
+        e desça de 10 em 10. Notebook quente ganha temperatura e silêncio;
+        se a BIOS travou o undervolt (proteção Plundervolt), a leitura de
+        volta mostra e nada é fingido.</div>
+    </div>
+    <p class="nota"><b>Proteções:</b> só offset negativo até -150 mV, PL1/PL2
+      presos a faixas conservadoras e ao máximo que a própria CPU declara;
+      confirmação antes de aplicar; <b>fechar o programa, desativar os
+      sensores ou Reset restaura os valores originais</b> de antes da
+      primeira aplicação; nada é reaplicado sozinho ao abrir. Se o
+      componente for morto à força, o último valor pode ficar até
+      reiniciar o PC.</p>
+    <p class="nota"><b>Limites honestos:</b> Speed Shift EPP, BD PROCHOT e
+      desligar o turbo não estão na lista permitida do módulo oficial do
+      PawnIO, então ficam fora em vez de fingidos. Em <b>AMD</b> não existe
+      ThrottleStop: o equivalente é Curve Optimizer/PBO na BIOS da
+      placa-mãe — esta página diz isso e não escreve nada.</p>
+  </section>
+
   <section class="pagina" id="pg-overlay">
     <h1>Overlay em jogo</h1>
     <p class="descricao">Tipo RivaTuner, do nosso jeito: FPS, frametime com gráfico,
@@ -1114,7 +1174,9 @@ CPU 6% 46°C · GPU 18%</div>
         <a href="#" id="sobre-lhm">Projeto oficial</a>.</li>
       <li><b>PawnIO 2.2.0</b> (GPL-2.0; módulos LGPL-2.1) — driver oficial assinado,
         embutido sem modificação, instalado só no teu clique com hash e assinatura
-        conferidos. <a href="#" id="sobre-pawnio">Site oficial</a>.</li>
+        conferidos. O módulo oficial <b>IntelMSR 0.2.12</b> (LGPL-2.1, assinado,
+        hash conferido) é o que a página Tuning CPU carrega nele.
+        <a href="#" id="sobre-pawnio">Site oficial</a>.</li>
       <li><b>PresentMon 2.6.1</b> (MIT) — ferramenta oficial da Intel que mede
         quadros via ETW, binário de console sem modificação, embutido com
         SHA-256 e assinatura conferidos antes de rodar.
@@ -1184,6 +1246,7 @@ document.querySelectorAll("nav button[data-pagina]").forEach(botao=>{
     document.querySelectorAll(".pagina").forEach(p=>p.classList.remove("ativa"));
     $("pg-"+botao.dataset.pagina).classList.add("ativa");
     if(botao.dataset.pagina==="historico") pedirHistorico();
+    if(botao.dataset.pagina==="tuning-cpu") enviar({cmd:"cpu-ler"});
     enviar({cmd:"tuning-pagina",ativa:botao.dataset.pagina==="tuning"});
     if(botao.dataset.pagina==="tuning"){ tuDesenharCurva(); tuDesenharFan(); tuMonitoramento(); }
     desenharTudo();
@@ -1359,6 +1422,7 @@ window.__estado = function(e){
   }
   renderSensores(SEN);
   renderFans(SEN, e.config.fans);
+  renderTuningCpu(SEN, L);
   renderNotebookFan(e.config.notebook_fan);
   renderOverlay(SEN.overlay, e.config.overlay);
 
@@ -1947,6 +2011,78 @@ $("f-ativar").addEventListener("click", ()=>enviar({cmd:"ativar-sensores"}));
 $("f-auto-todos").addEventListener("click", ()=>enviar({cmd:"fan-auto-todos"}));
 $("f-reaplicar").addEventListener("click", ()=>enviar({cmd:"fan-reaplicar-salvos",
   permitir_abaixo_do_piso:fansPermitirAbaixo()}));
+
+// Tuning CPU estilo ThrottleStop (0.9.12)
+let tcPreenchido=false;
+function tcSlider(id, rotulo, unidade){
+  const el=$(id);
+  const mostrar=()=>{ $(rotulo).textContent = el.value+" "+unidade; };
+  el.addEventListener("input", mostrar); mostrar();
+}
+tcSlider("tc-core","tc-core-valor","mV");
+tcSlider("tc-cache","tc-cache-valor","mV");
+tcSlider("tc-igpu","tc-igpu-valor","mV");
+tcSlider("tc-pl1","tc-pl1-valor","W");
+tcSlider("tc-pl2","tc-pl2-valor","W");
+$("tc-ativar").addEventListener("click",()=>enviar({cmd:"ativar-sensores"}));
+$("tc-ler").addEventListener("click",()=>enviar({cmd:"cpu-ler"}));
+$("tc-reset").addEventListener("click",()=>enviar({cmd:"cpu-reset"}));
+$("tc-aplicar").addEventListener("click",()=>enviar({cmd:"cpu-aplicar",
+  core_mv:parseInt($("tc-core").value,10),
+  cache_mv:parseInt($("tc-cache").value,10),
+  igpu_mv:parseInt($("tc-igpu").value,10),
+  pl1_w:parseFloat($("tc-pl1").value),
+  pl2_w:parseFloat($("tc-pl2").value)}));
+function renderTuningCpu(SEN, L){
+  const nomeCpu=(L&&L.cpu_nome)||null;
+  const tc=SEN.cpu_tuning||null;
+  $("tc-nome").textContent=(tc&&tc.nome)||nomeCpu||"sem leitura";
+  const ativo=SEN.estado==="ativo";
+  $("tc-ativar").style.display=ativo?"none":"";
+  const nome=(nomeCpu||"").toLowerCase();
+  const amd = (tc&&tc.fornecedor==="amd") || nome.includes("amd") || nome.includes("ryzen");
+  const intel = (tc&&tc.fornecedor==="intel") || nome.includes("intel");
+  let texto="";
+  if(amd){
+    texto="Processador AMD: ThrottleStop não se aplica aqui. O equivalente é "+
+      "Curve Optimizer / PBO na BIOS da placa-mãe — esta página não escreve "+
+      "nada neste PC.";
+  } else if(!ativo){
+    texto="Ative os sensores completos (um UAC só, mesmo componente) para ler "+
+      "undervolt e PL1/PL2 da CPU e aplicar no clique.";
+  } else if(!tc){
+    texto="Sensores ativos. Clique em Reler da CPU.";
+  } else if(tc.mensagem){
+    texto=(tc.mensagem_erro?"⚠ ":"")+tc.mensagem;
+  }
+  if(tc && tc.msr_ok){
+    const partes=[];
+    if(tc.core_mv!==null&&tc.core_mv!==undefined) partes.push("Core "+num(tc.core_mv,1)+" mV");
+    if(tc.cache_mv!==null&&tc.cache_mv!==undefined) partes.push("Cache "+num(tc.cache_mv,1)+" mV");
+    if(tc.igpu_mv!==null&&tc.igpu_mv!==undefined) partes.push("iGPU "+num(tc.igpu_mv,1)+" mV");
+    if(tc.pl1_w!==null&&tc.pl1_w!==undefined) partes.push("PL1 "+num(tc.pl1_w,1)+" W");
+    if(tc.pl2_w!==null&&tc.pl2_w!==undefined) partes.push("PL2 "+num(tc.pl2_w,1)+" W");
+    if(tc.tdp_w) partes.push("TDP "+num(tc.tdp_w,0)+" W");
+    if(tc.tjmax_c) partes.push("TjMax "+num(tc.tjmax_c,0)+" °C");
+    if(tc.turbo_max_mhz) partes.push("turbo máx "+num(tc.turbo_max_mhz,0)+" MHz");
+    if(tc.aplicado) partes.push("aplicado nesta sessão (restaura ao fechar)");
+    if(partes.length) texto=(texto?texto+"\n":"")+"Lido da CPU: "+partes.join(" · ");
+    if(!tcPreenchido){
+      tcPreenchido=true;
+      const por=(id,v,passo)=>{ if(v!==null&&v!==undefined){
+        const el=$(id); el.value=Math.round(v/passo)*passo;
+        el.dispatchEvent(new Event("input")); } };
+      por("tc-core",tc.core_mv,5); por("tc-cache",tc.cache_mv,5);
+      por("tc-igpu",tc.igpu_mv,5); por("tc-pl1",tc.pl1_w,1);
+      por("tc-pl2",tc.pl2_w,1);
+    }
+  }
+  $("tc-estado").textContent=texto||"…";
+  $("tc-controles").style.display=amd?"none":"";
+  $("tc-aplicar").disabled=!ativo||!intel;
+  $("tc-reset").disabled=!ativo||!intel;
+  $("tc-ler").disabled=!ativo;
+}
 
 function renderFans(SEN, CFG){
   if(!CFG) CFG={salvos:{},reaplicar_ao_ativar:false,permitir_abaixo_do_piso:false};

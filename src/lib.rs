@@ -29,6 +29,7 @@ pub mod overlay;
 pub mod pagina;
 pub mod sensores;
 pub mod tuning;
+pub mod tuning_cpu;
 #[allow(dead_code)]
 pub mod sensores_hashes;
 

@@ -751,6 +751,45 @@ impl App {
                     fans.salvos.clear();
                 });
             }
+            "cpu-ler" => {
+                self.gerenciador_sensores.cpu_ler();
+            }
+            "cpu-reset" => {
+                core::log("clique: tuning cpu reset");
+                self.gerenciador_sensores.cpu_reset();
+            }
+            "cpu-aplicar" => {
+                let pedido = core::tuning_cpu::PedidoCpu {
+                    core_mv: pedido["core_mv"].as_i64().unwrap_or(999) as i32,
+                    cache_mv: pedido["cache_mv"].as_i64().unwrap_or(999) as i32,
+                    igpu_mv: pedido["igpu_mv"].as_i64().unwrap_or(999) as i32,
+                    pl1_w: pedido["pl1_w"].as_f64().unwrap_or(f64::NAN),
+                    pl2_w: pedido["pl2_w"].as_f64().unwrap_or(f64::NAN),
+                };
+                match core::tuning_cpu::validar_pedido(pedido) {
+                    Ok(pedido) => {
+                        if !confirmar_nativo(
+                            &self.janela,
+                            "Lastro Rust — Tuning CPU",
+                            &format!(
+                                "Aplicar undervolt Core {} mV, Cache {} mV,                                  iGPU {} mV e PL1 {:.0} W / PL2 {:.0} W?\n\n                                 Undervolt demais pode travar ou                                  reiniciar o PC (sem dano permanente:                                  reiniciou, voltou). Comece com -50 mV                                  e desça aos poucos. Fechar o programa                                  restaura os valores originais.",
+                                pedido.core_mv, pedido.cache_mv,
+                                pedido.igpu_mv, pedido.pl1_w, pedido.pl2_w
+                            ),
+                        ) {
+                            core::log("tuning cpu: cancelado na confirmação nativa");
+                            return;
+                        }
+                        core::log(&format!(
+                            "clique: tuning cpu core {} cache {} igpu {}                              pl1 {:.1} pl2 {:.1}",
+                            pedido.core_mv, pedido.cache_mv,
+                            pedido.igpu_mv, pedido.pl1_w, pedido.pl2_w
+                        ));
+                        self.gerenciador_sensores.cpu_aplicar(pedido);
+                    }
+                    Err(erro) => self.aviso(erro, true),
+                }
+            }
             "fan-reaplicar-salvos" => {
                 let permitir = pedido["permitir_abaixo_do_piso"]
                     .as_bool()
