@@ -784,6 +784,9 @@ pub struct OverlayVisivel {
     pub mensagem: String,
     pub jogo: Option<String>,
     pub pid: Option<u32>,
+    /// API gráfica do alvo (0.9.9), pelos módulos carregados;
+    /// None sem alvo, "API sem leitura" quando o Windows nega.
+    pub api_grafica: Option<crate::overlay::ApiGraficaDetectada>,
     pub fps: Option<f64>,
     pub frametime_ms: Option<f64>,
     pub low_1_fps: Option<f64>,
@@ -801,6 +804,7 @@ impl Default for OverlayVisivel {
             mensagem: "Overlay desligado.".into(),
             jogo: None,
             pid: None,
+            api_grafica: None,
             fps: None,
             frametime_ms: None,
             low_1_fps: None,
@@ -1556,6 +1560,7 @@ mod win {
             if comp.overlay.estado != crate::overlay::EstadoOverlay::Ativo {
                 comp.overlay.jogo = None;
                 comp.overlay.pid = None;
+                comp.overlay.api_grafica = None;
                 comp.overlay.fps = None;
                 comp.overlay.frametime_ms = None;
                 comp.overlay.low_1_fps = None;
@@ -2299,6 +2304,21 @@ mod win {
             usuario: *mut FileTime,
         ) -> i32;
         fn LocalFree(memoria: *mut c_void) -> *mut c_void;
+        // PSAPI no kernel32 (0.9.9): módulos do processo alvo
+        // para detectar a API gráfica, sem injeção.
+        fn K32EnumProcessModulesEx(
+            processo: Handle,
+            modulos: *mut Handle,
+            tamanho: u32,
+            necessario: *mut u32,
+            filtro: u32,
+        ) -> i32;
+        fn K32GetModuleFileNameExW(
+            processo: Handle,
+            modulo: Handle,
+            nome: *mut u16,
+            tamanho: u32,
+        ) -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -2888,6 +2908,8 @@ mod win {
             (String, crate::overlay::JanelaQuadros),
         >,
         alvo: Option<(u32, String)>,
+        /// Cache da API gráfica do alvo (0.9.9), por identidade.
+        api_cache: Option<crate::overlay::CacheApiGrafica>,
         captura_pid: Option<u32>,
     }
 
@@ -2987,6 +3009,122 @@ mod win {
                 Some(criacao),
             )
         })
+    }
+
+    /// API gráfica do alvo (0.9.9) pelos módulos carregados
+    /// (PSAPI `K32EnumProcessModulesEx`), sem injeção e sem
+    /// privilégio novo: o app lê o processo do jogo como
+    /// usuário comum. Jogo protegido/anti-cheat/elevado pode
+    /// negar a abertura ou a enumeração — devolve "API sem
+    /// leitura", nunca um chute. A criação esperada (quando
+    /// conhecida) é conferida no handle aberto: PID reusado
+    /// entre a escolha do alvo e esta leitura não herda a API
+    /// do processo anterior.
+    fn ler_api_grafica(
+        pid: u32,
+        criacao_esperada: Option<u64>,
+    ) -> crate::overlay::ApiGraficaDetectada {
+        // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ; reserva
+        // com PROCESS_QUERY_LIMITED_INFORMATION | VM_READ.
+        let processo = unsafe {
+            let handle = OpenProcess(0x0400 | 0x0010, 0, pid);
+            if handle.is_null() {
+                OpenProcess(0x1000 | 0x0010, 0, pid)
+            } else {
+                handle
+            }
+        };
+        if processo.is_null() {
+            return crate::overlay::ApiGraficaDetectada::sem_leitura();
+        }
+        let resultado = (|| {
+            if let Some(esperada) = criacao_esperada {
+                let mut criacao = FileTime::default();
+                let mut saida = FileTime::default();
+                let mut kernel = FileTime::default();
+                let mut usuario = FileTime::default();
+                let ok = unsafe {
+                    GetProcessTimes(
+                        processo,
+                        &mut criacao,
+                        &mut saida,
+                        &mut kernel,
+                        &mut usuario,
+                    )
+                };
+                let lida = if ok == 0 {
+                    None
+                } else {
+                    filetime_para_unix_ms(
+                        ((criacao.alto as u64) << 32)
+                            | criacao.baixo as u64,
+                    )
+                };
+                if lida != Some(esperada) {
+                    return crate::overlay::ApiGraficaDetectada::sem_leitura();
+                }
+            }
+            // LIST_MODULES_ALL = 0x03 (32 e 64 bits).
+            let mut capacidade = 1024usize;
+            let modulos = loop {
+                let mut buffer: Vec<Handle> =
+                    vec![std::ptr::null_mut(); capacidade];
+                let mut necessario: u32 = 0;
+                let ok = unsafe {
+                    K32EnumProcessModulesEx(
+                        processo,
+                        buffer.as_mut_ptr(),
+                        (capacidade * std::mem::size_of::<Handle>())
+                            as u32,
+                        &mut necessario,
+                        0x03,
+                    )
+                };
+                if ok == 0 {
+                    return crate::overlay::ApiGraficaDetectada::sem_leitura();
+                }
+                let quantidade = (necessario as usize)
+                    / std::mem::size_of::<Handle>();
+                if quantidade <= capacidade {
+                    buffer.truncate(quantidade);
+                    break buffer;
+                }
+                if capacidade >= 8192 {
+                    return crate::overlay::ApiGraficaDetectada::sem_leitura();
+                }
+                capacidade = quantidade.min(8192);
+            };
+            let mut caminhos: Vec<String> = Vec::new();
+            for modulo in modulos {
+                if modulo.is_null() {
+                    continue;
+                }
+                let mut nome = vec![0u16; 1024];
+                let escritos = unsafe {
+                    K32GetModuleFileNameExW(
+                        processo,
+                        modulo,
+                        nome.as_mut_ptr(),
+                        nome.len() as u32,
+                    )
+                };
+                if escritos == 0 {
+                    continue;
+                }
+                let caminho = String::from_utf16_lossy(
+                    &nome[..(escritos as usize).min(nome.len())],
+                );
+                if !caminho.is_empty() {
+                    caminhos.push(caminho);
+                }
+            }
+            if caminhos.is_empty() {
+                return crate::overlay::ApiGraficaDetectada::sem_leitura();
+            }
+            crate::overlay::classificar_api_grafica(&caminhos)
+        })();
+        unsafe { CloseHandle(processo) };
+        resultado
     }
 
     /// Primeiro plano para o modo "só com jogo" (B7):
@@ -3521,6 +3659,7 @@ mod win {
             ultimo_log_ritmo: Instant::now(),
             janelas: std::collections::HashMap::new(),
             alvo: None,
+            api_cache: None,
             captura_pid: None,
         })
     }
@@ -4001,6 +4140,66 @@ mod win {
             }
             sessao.alvo = alvo.clone();
         }
+        // API gráfica do alvo (0.9.9): módulos carregados via
+        // PSAPI, com cache por identidade — só enumera quando o
+        // alvo muda (ou retry espaçado sem principal ainda),
+        // nunca por frame/quadro.
+        let api_grafica = match &sessao.alvo {
+            Some((pid, nome)) => {
+                let criacao_conhecida = sessao
+                    .identidades_candidatos
+                    .get(pid)
+                    .filter(|registrada| {
+                        nome.eq_ignore_ascii_case(&registrada.nome)
+                    })
+                    .and_then(|registrada| registrada.criacao_unix_ms);
+                let precisa = sessao
+                    .api_cache
+                    .as_ref()
+                    .map(|cache| {
+                        cache.precisa_atualizar(
+                            *pid,
+                            nome,
+                            criacao_conhecida,
+                            agora,
+                        )
+                    })
+                    .unwrap_or(true);
+                if precisa {
+                    // Criação para conferir no handle e fixar no
+                    // cache: a registrada do candidato, ou lida
+                    // agora se o nome ainda é o do alvo.
+                    let criacao = criacao_conhecida.or_else(|| {
+                        ler_processo(*pid).and_then(|(lido, criacao)| {
+                            if lido.eq_ignore_ascii_case(nome.trim()) {
+                                criacao
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let detectada = ler_api_grafica(*pid, criacao);
+                    crate::log(&format!(
+                        "overlay: API gráfica de {nome} (pid {pid}): {}",
+                        detectada.texto
+                    ));
+                    sessao.api_cache = Some(
+                        crate::overlay::CacheApiGrafica::nova(
+                            *pid,
+                            nome,
+                            criacao,
+                            detectada,
+                            agora,
+                        ),
+                    );
+                }
+                sessao
+                    .api_cache
+                    .as_ref()
+                    .map(|cache| cache.detectada.clone())
+            }
+            None => None,
+        };
         // Informa o alvo ao sidecar para filtrar na origem.
         let alvo_pid = sessao.alvo.as_ref().map(|(pid, _)| *pid);
         if alvo_pid != sessao.alvo_enviado {
@@ -4026,6 +4225,7 @@ mod win {
                         .and_then(|(_, janela)| janela.estatisticas());
                     comp.overlay.jogo = Some(nome.clone());
                     comp.overlay.pid = Some(*pid);
+                    comp.overlay.api_grafica = api_grafica.clone();
                     comp.overlay.fps = stats.map(|s| s.fps_medio);
                     comp.overlay.frametime_ms =
                         stats.map(|s| s.frametime_medio_ms);
@@ -4044,6 +4244,7 @@ mod win {
                 None => {
                     comp.overlay.jogo = None;
                     comp.overlay.pid = None;
+                    comp.overlay.api_grafica = None;
                     comp.overlay.fps = None;
                     comp.overlay.frametime_ms = None;
                     comp.overlay.low_1_fps = None;
@@ -4437,6 +4638,7 @@ mod win {
                             crate::log("overlay ligado no componente ativo");
                         } else {
                             atual.alvo = None;
+                            atual.api_cache = None;
                             atual.alvo_enviado = None;
                             atual.candidatos.clear();
                             atual.identidades_candidatos.clear();
@@ -4682,6 +4884,7 @@ mod win {
                         atual.quer_overlay = false;
                         atual.tentativas_overlay = 0;
                         atual.alvo = None;
+                        atual.api_cache = None;
                         atual.alvo_enviado = None;
                         quer_overlay = false;
                         definir_overlay(

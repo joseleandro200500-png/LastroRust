@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.8 — Edição Leandro
+# Lastro Rust 0.9.9 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,27 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.9 — API gráfica do jogo no overlay
+
+- **Detecção sem injeção:** pelos módulos carregados do processo
+  alvo (PSAPI `K32EnumProcessModulesEx`, no gerenciador que já
+  conhece o PID): `d3d12.dll` → DirectX 12, `d3d11.dll` →
+  DirectX 11, `vulkan-1.dll` → Vulkan, `opengl32.dll` → OpenGL.
+  `dxgi.dll` sozinho não identifica (DX11 e DX12 usam).
+- **Várias APIs:** aparecem juntas, principal primeiro.
+  `d3d11.dll` fora do System32 + Vulkan = provável **DXVK**
+  (idem VKD3D para DirectX 12, Zink para OpenGL); sem essa
+  assinatura, a principal é estimativa declarada na página.
+- **Onde aparece:** linha "API" no overlay e na página Overlay
+  (ao vivo, com o texto completo). Liga/desliga nas métricas do
+  overlay, persistido em `dados.json` (ligado por padrão).
+- **Cache por identidade** (PID + nome + criação): enumera só
+  quando o alvo muda; sem principal ainda, tenta de novo a cada
+  5 s. Sem custo por frame.
+- **Limite honesto:** jogo protegido, com anti-cheat ou elevado
+  pode negar listar os módulos — aparece "API sem leitura",
+  nunca um chute.
 
 ## Novidades da 0.9.8 — correções de tuning + lock real de clock
 

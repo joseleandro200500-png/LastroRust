@@ -1307,6 +1307,7 @@ mod testes {
         config.overlay.opacidade = 0.5;
         config.overlay.atalho = "Ctrl+Alt+O".into();
         config.overlay.metricas.clocks = false;
+        config.overlay.metricas.api_grafica = false;
         config
             .fans
             .salvos
@@ -1321,6 +1322,7 @@ mod testes {
         assert_eq!(lida.overlay.opacidade, 0.5);
         assert_eq!(lida.overlay.atalho, "Ctrl+Alt+O");
         assert!(!lida.overlay.metricas.clocks);
+        assert!(!lida.overlay.metricas.api_grafica);
         assert_eq!(
             lida.fans.salvos.get("/lpc/x|/lpc/x/control/0"),
             Some(&50.0)
@@ -1335,6 +1337,8 @@ mod testes {
         let antiga = Config::carregar_de(&caminho);
         assert_eq!(antiga.preco_kwh, 1.5);
         assert_eq!(antiga.overlay.atalho, "Ctrl+Shift+O");
+        // Sem o campo api_grafica (0.9.8-): métrica ligada.
+        assert!(antiga.overlay.metricas.api_grafica);
         // Sem o campo fans: padrão seguro, nada reaplicado sozinho.
         assert!(antiga.fans.salvos.is_empty());
         assert!(!antiga.fans.reaplicar_ao_ativar);

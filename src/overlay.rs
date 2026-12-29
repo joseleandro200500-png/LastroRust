@@ -46,6 +46,11 @@ pub struct MetricasOverlay {
     pub vram: bool,
     #[serde(default = "sim")]
     pub clocks: bool,
+    /// API gráfica do jogo (0.9.9): DirectX 11/12, Vulkan ou
+    /// OpenGL, detectada pelos módulos carregados do processo
+    /// alvo (sem injeção). dados.json antigo sem o campo liga.
+    #[serde(default = "sim")]
+    pub api_grafica: bool,
 }
 
 fn sim() -> bool {
@@ -63,6 +68,7 @@ impl Default for MetricasOverlay {
             ram: true,
             vram: true,
             clocks: true,
+            api_grafica: true,
         }
     }
 }
@@ -703,6 +709,253 @@ pub fn escolher_alvo_exigente(
 }
 
 // ---------------------------------------------------------------------
+// API gráfica do processo alvo (0.9.9)
+// ---------------------------------------------------------------------
+//
+// Sem injeção: quem chama enumera os módulos carregados do
+// processo alvo (PSAPI, no gerenciador que já conhece o PID) e
+// passa os caminhos para cá. A classificação é lógica pura:
+//
+// - d3d12.dll/d3d12core.dll -> DirectX 12
+// - d3d11.dll               -> DirectX 11
+// - vulkan-1.dll            -> Vulkan
+// - opengl32.dll            -> OpenGL
+// - dxgi.dll sozinho não identifica a API (DX11 e DX12 usam).
+//
+// Várias APIs carregadas são comuns (overlay de loja, camada de
+// tradução). O caminho do módulo desempata a tradução: d3d11.dll
+// FORA do System32 + Vulkan é a assinatura do DXVK (o jogo fala
+// DirectX 11, quem renderiza é o Vulkan); d3d12.dll fora do
+// System32 + Vulkan, do VKD3D; opengl32.dll fora do System32 +
+// Vulkan, do Zink. Sem essa assinatura, a principal é estimativa
+// por prioridade e as demais aparecem como "também" — nunca uma
+// certeza fingida. Processo protegido/anti-cheat/elevado pode
+// negar a enumeração: aí é "API sem leitura", nunca inventado.
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiGraficaDetectada {
+    /// Texto pronto para overlay/página ("DirectX 11 (provável
+    /// DXVK → Vulkan)", "API sem leitura" etc.).
+    pub texto: String,
+    /// API principal estimada; None = sem leitura/identificação.
+    pub principal: Option<String>,
+    /// Todas as APIs detectadas, principal primeiro.
+    pub detectadas: Vec<String>,
+    /// Nota honesta (camada de tradução provável, várias APIs).
+    pub nota: Option<String>,
+    /// True quando não deu para enumerar os módulos do alvo.
+    pub sem_leitura: bool,
+}
+
+impl ApiGraficaDetectada {
+    pub fn sem_leitura() -> Self {
+        ApiGraficaDetectada {
+            texto: "API sem leitura".into(),
+            principal: None,
+            detectadas: Vec::new(),
+            nota: Some(
+                "o Windows negou listar os módulos do jogo \
+                 (processo protegido, anti-cheat ou elevado)"
+                    .into(),
+            ),
+            sem_leitura: true,
+        }
+    }
+}
+
+/// Uma API achada nos módulos: nome + se algum módulo dela veio
+/// de fora do System32/SysWOW64 (assinatura de tradução).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ApiAchada {
+    nome: &'static str,
+    fora_do_sistema: bool,
+}
+
+fn modulo_api(caminho: &str) -> Option<(&'static str, bool)> {
+    let normalizado = caminho.trim().replace('/', "\\").to_ascii_lowercase();
+    let arquivo = normalizado.rsplit('\\').next().unwrap_or("");
+    let nome = match arquivo {
+        "d3d12.dll" | "d3d12core.dll" => "DirectX 12",
+        "d3d11.dll" => "DirectX 11",
+        "vulkan-1.dll" => "Vulkan",
+        "opengl32.dll" => "OpenGL",
+        _ => return None,
+    };
+    // d3d12core.dll do Agility SDK mora na pasta do jogo sem ser
+    // tradução: só d3d12.dll fora do sistema conta como sinal.
+    let fora = arquivo != "d3d12core.dll"
+        && !normalizado.contains("\\windows\\system32\\")
+        && !normalizado.contains("\\windows\\syswow64\\")
+        && normalizado.contains('\\');
+    Some((nome, fora))
+}
+
+/// Prioridade da principal quando várias APIs nativas estão
+/// carregadas sem assinatura de tradução (estimativa declarada).
+const PRIORIDADE_API: &[&str] = &["DirectX 12", "DirectX 11", "Vulkan", "OpenGL"];
+
+pub fn classificar_api_grafica(modulos: &[String]) -> ApiGraficaDetectada {
+    let mut achadas: Vec<ApiAchada> = Vec::new();
+    let mut tem_dxgi = false;
+    for caminho in modulos {
+        let arquivo = caminho
+            .trim()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if arquivo.rsplit('\\').next() == Some("dxgi.dll") {
+            tem_dxgi = true;
+            continue;
+        }
+        if let Some((nome, fora)) = modulo_api(caminho) {
+            match achadas.iter_mut().find(|a| a.nome == nome) {
+                Some(existente) => {
+                    existente.fora_do_sistema |= fora;
+                }
+                None => achadas.push(ApiAchada {
+                    nome,
+                    fora_do_sistema: fora,
+                }),
+            }
+        }
+    }
+    if achadas.is_empty() {
+        return ApiGraficaDetectada {
+            texto: "API sem leitura".into(),
+            principal: None,
+            detectadas: Vec::new(),
+            nota: Some(if tem_dxgi {
+                "só o DXGI apareceu nos módulos; ele não distingue \
+                 DirectX 11 de 12"
+                    .into()
+            } else {
+                "nenhum módulo de DirectX/Vulkan/OpenGL nos módulos \
+                 do jogo (pode carregar depois)"
+                    .into()
+            }),
+            sem_leitura: false,
+        };
+    }
+    let tem = |nome: &str| achadas.iter().any(|a| a.nome == nome);
+    let fora = |nome: &str| {
+        achadas
+            .iter()
+            .any(|a| a.nome == nome && a.fora_do_sistema)
+    };
+    // Assinatura de camada de tradução: a API que o jogo fala é
+    // a principal; o Vulkan é quem renderiza por baixo.
+    let traducao = if tem("Vulkan") && fora("DirectX 11") {
+        Some(("DirectX 11", "provável DXVK → Vulkan"))
+    } else if tem("Vulkan") && fora("DirectX 12") {
+        Some(("DirectX 12", "provável VKD3D → Vulkan"))
+    } else if tem("Vulkan") && fora("OpenGL") {
+        Some(("OpenGL", "provável Zink → Vulkan"))
+    } else {
+        None
+    };
+    let (principal, nota) = match traducao {
+        Some((principal, nota)) => (principal, Some(nota.to_string())),
+        None if achadas.len() == 1 => (achadas[0].nome, None),
+        None => {
+            let principal = PRIORIDADE_API
+                .iter()
+                .copied()
+                .find(|nome| tem(nome))
+                .unwrap_or(achadas[0].nome);
+            (
+                principal,
+                Some(
+                    "várias APIs carregadas; principal é estimativa"
+                        .into(),
+                ),
+            )
+        }
+    };
+    let mut detectadas = vec![principal.to_string()];
+    for nome in PRIORIDADE_API {
+        if *nome != principal && tem(nome) {
+            detectadas.push(nome.to_string());
+        }
+    }
+    let texto = match (&nota, detectadas.len()) {
+        (Some(nota), _) if traducao.is_some() => {
+            format!("{principal} ({nota})")
+        }
+        (_, 1) => principal.to_string(),
+        _ => format!(
+            "{} · também {}",
+            principal,
+            detectadas[1..].join(", ")
+        ),
+    };
+    ApiGraficaDetectada {
+        texto,
+        principal: Some(principal.to_string()),
+        detectadas,
+        nota,
+        sem_leitura: false,
+    }
+}
+
+/// Cache da detecção por identidade do alvo (PID + nome +
+/// criação): enumerar módulos é barato, mas não é por frame —
+/// só quando o alvo muda. Sem principal ainda (módulo pode
+/// carregar depois, ou leitura negada), tenta de novo a cada
+/// `RETRY_API_MS`; com principal, a identidade segura o valor.
+pub const RETRY_API_MS: u64 = 5_000;
+
+#[derive(Debug, Clone)]
+pub struct CacheApiGrafica {
+    pid: u32,
+    nome: String,
+    criacao_unix_ms: Option<u64>,
+    pub detectada: ApiGraficaDetectada,
+    ultima_tentativa_ms: u64,
+}
+
+impl CacheApiGrafica {
+    pub fn nova(
+        pid: u32,
+        nome: &str,
+        criacao_unix_ms: Option<u64>,
+        detectada: ApiGraficaDetectada,
+        agora_ms: u64,
+    ) -> Self {
+        CacheApiGrafica {
+            pid,
+            nome: nome.trim().to_ascii_lowercase(),
+            criacao_unix_ms,
+            detectada,
+            ultima_tentativa_ms: agora_ms,
+        }
+    }
+
+    /// Precisa (re)enumerar os módulos para este alvo agora?
+    pub fn precisa_atualizar(
+        &self,
+        pid: u32,
+        nome: &str,
+        criacao_unix_ms: Option<u64>,
+        agora_ms: u64,
+    ) -> bool {
+        let mesma_identidade = self.pid == pid
+            && self.nome == nome.trim().to_ascii_lowercase()
+            && match (self.criacao_unix_ms, criacao_unix_ms) {
+                (Some(a), Some(b)) => a == b,
+                // Criação conhecida agora e cache sem ela: relê
+                // uma vez para fixar a identidade completa.
+                (None, Some(_)) => false,
+                _ => true,
+            };
+        if !mesma_identidade {
+            return true;
+        }
+        self.detectada.principal.is_none()
+            && agora_ms.saturating_sub(self.ultima_tentativa_ms)
+                >= RETRY_API_MS
+    }
+}
+
+// ---------------------------------------------------------------------
 // Captura de sessão
 // ---------------------------------------------------------------------
 
@@ -953,6 +1206,127 @@ mod testes {
         assert_eq!(resultado.estatisticas.descartados, 1);
         assert!((resultado.estatisticas.fps_medio - 1000.0 / 15.0).abs() < 1e-9);
         assert!(!captura.ativa());
+    }
+
+    fn modulos(lista: &[&str]) -> Vec<String> {
+        lista.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn api_grafica_uma_so() {
+        let dx12 = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\d3d12.dll",
+            r"C:\Windows\System32\dxgi.dll",
+            r"C:\Windows\System32\kernel32.dll",
+        ]));
+        assert_eq!(dx12.texto, "DirectX 12");
+        assert_eq!(dx12.principal.as_deref(), Some("DirectX 12"));
+        assert_eq!(dx12.detectadas, vec!["DirectX 12"]);
+        assert!(!dx12.sem_leitura);
+        let vulkan = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\vulkan-1.dll",
+        ]));
+        assert_eq!(vulkan.texto, "Vulkan");
+        let gl = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\opengl32.dll",
+        ]));
+        assert_eq!(gl.texto, "OpenGL");
+        // Maiúsculas e caminho com / também casam.
+        let dx11 = classificar_api_grafica(&modulos(&[
+            "C:/Windows/System32/D3D11.DLL",
+        ]));
+        assert_eq!(dx11.texto, "DirectX 11");
+        // Agility SDK: d3d12core na pasta do jogo é DirectX 12
+        // nativo, não tradução.
+        let agility = classificar_api_grafica(&modulos(&[
+            r"D:\Jogos\Jogo\d3d12core.dll",
+            r"C:\Windows\System32\dxgi.dll",
+        ]));
+        assert_eq!(agility.texto, "DirectX 12");
+    }
+
+    #[test]
+    fn api_grafica_traducao_dxvk_vkd3d_zink() {
+        // DXVK: d3d11.dll na pasta do jogo + Vulkan do sistema.
+        let dxvk = classificar_api_grafica(&modulos(&[
+            r"D:\Jogos\PoE\d3d11.dll",
+            r"D:\Jogos\PoE\dxgi.dll",
+            r"C:\Windows\System32\vulkan-1.dll",
+        ]));
+        assert_eq!(dxvk.principal.as_deref(), Some("DirectX 11"));
+        assert_eq!(dxvk.detectadas, vec!["DirectX 11", "Vulkan"]);
+        assert_eq!(dxvk.texto, "DirectX 11 (provável DXVK → Vulkan)");
+        let vkd3d = classificar_api_grafica(&modulos(&[
+            r"D:\Jogos\Jogo\d3d12.dll",
+            r"C:\Windows\System32\vulkan-1.dll",
+        ]));
+        assert_eq!(vkd3d.texto, "DirectX 12 (provável VKD3D → Vulkan)");
+        let zink = classificar_api_grafica(&modulos(&[
+            r"D:\Jogos\Jogo\opengl32.dll",
+            r"C:\Windows\System32\vulkan-1.dll",
+        ]));
+        assert_eq!(zink.texto, "OpenGL (provável Zink → Vulkan)");
+    }
+
+    #[test]
+    fn api_grafica_varias_e_sem_identificacao() {
+        // Jogo Vulkan com d3d11 do sistema (overlay de loja):
+        // várias APIs, principal é estimativa declarada.
+        let varias = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\vulkan-1.dll",
+            r"C:\Windows\System32\d3d11.dll",
+        ]));
+        assert_eq!(varias.detectadas.len(), 2);
+        assert_eq!(varias.detectadas[0], varias.principal.clone().unwrap());
+        assert!(varias.texto.contains("também"), "{}", varias.texto);
+        assert!(varias.nota.unwrap().contains("estimativa"));
+        // Só DXGI não distingue 11 de 12: sem inventar.
+        let so_dxgi = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\dxgi.dll",
+            r"C:\Windows\System32\kernel32.dll",
+        ]));
+        assert_eq!(so_dxgi.texto, "API sem leitura");
+        assert!(so_dxgi.principal.is_none());
+        assert!(so_dxgi.nota.unwrap().contains("DXGI"));
+        // Nenhum módulo de API: idem.
+        let nada = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\kernel32.dll",
+        ]));
+        assert_eq!(nada.texto, "API sem leitura");
+        assert!(nada.principal.is_none());
+        // Enumeração negada (protegido/anti-cheat/elevado).
+        let negada = ApiGraficaDetectada::sem_leitura();
+        assert_eq!(negada.texto, "API sem leitura");
+        assert!(negada.sem_leitura);
+    }
+
+    #[test]
+    fn cache_api_grafica_por_identidade() {
+        let ok = classificar_api_grafica(&modulos(&[
+            r"C:\Windows\System32\d3d12.dll",
+        ]));
+        let cache = CacheApiGrafica::nova(4242, "Jogo.exe", Some(100), ok, 0);
+        // Mesmo alvo com principal: não reenumera (sem custo por frame).
+        assert!(!cache.precisa_atualizar(4242, "jogo.exe", Some(100), 60_000));
+        // Alvo mudou: atualiza.
+        assert!(cache.precisa_atualizar(777, "Outro.exe", Some(100), 60_000));
+        // PID reusado (outra criação): atualiza.
+        assert!(cache.precisa_atualizar(4242, "Jogo.exe", Some(200), 60_000));
+        // Sem principal: tenta de novo só depois do retry.
+        let cache = CacheApiGrafica::nova(
+            4242,
+            "Jogo.exe",
+            Some(100),
+            ApiGraficaDetectada::sem_leitura(),
+            10_000,
+        );
+        assert!(!cache.precisa_atualizar(4242, "Jogo.exe", Some(100), 12_000));
+        assert!(cache.precisa_atualizar(
+            4242,
+            "Jogo.exe",
+            Some(100),
+            10_000 + RETRY_API_MS
+        ));
     }
 
     #[test]

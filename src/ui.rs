@@ -775,6 +775,12 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       o overlay (limite de qualquer overlay sem injeção). Sem injeção não é garantia
       contra anti-cheat — cada jogo tem sua regra; se um anti-cheat implicar, desative.
       Limitador de FPS fica fora: usa o painel da NVIDIA ou o do próprio jogo.</p>
+    <p class="nota"><b>API gráfica do jogo:</b> detectada pelos módulos carregados
+      do processo alvo (d3d11/d3d12/vulkan-1/opengl32), sem injetar nada. Várias
+      APIs carregadas aparecem juntas, com a principal primeiro; d3d11 fora do
+      sistema + Vulkan é marcado como provável DXVK. Jogo protegido, com
+      anti-cheat ou elevado pode negar a leitura — aí aparece “API sem leitura”,
+      nunca um chute.</p>
     <p class="nota">Sem os sensores completos ativos, o overlay mostra o que o modo
       normal já lê (GPU pela NVML, uso de CPU/RAM) e nomeia o que falta — temperatura
       e clock da CPU pedem os sensores completos. Número ausente aparece como
@@ -806,6 +812,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       <label><input type="checkbox" id="o-m-ram"> RAM</label>
       <label><input type="checkbox" id="o-m-vram"> VRAM</label>
       <label><input type="checkbox" id="o-m-clocks"> Clocks</label>
+      <label><input type="checkbox" id="o-m-api"> API gráfica do jogo</label>
     </div>
     <label class="campo" for="o-atalho">Atalho global mostrar/esconder</label>
     <select id="o-atalho">
@@ -1033,7 +1040,9 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         monitoramento — só APIs do driver oficial, faixa da placa, leitura de
         volta e restauração ao fechar por padrão;</li>
       <li><b>overlay tipo RivaTuner</b> (opcional): FPS, frametime com gráfico,
-        1%/0,1% low, CPU/GPU/RAM/VRAM/clocks, atalhos globais e captura de
+        1%/0,1% low, CPU/GPU/RAM/VRAM/clocks, API gráfica do jogo
+        (DirectX 11/12, Vulkan, OpenGL pelos módulos do processo, sem
+        injeção), atalhos globais e captura de
         sessão com CSV — sem injeção no jogo e sem limitador de FPS.</li>
     </ul>
     <h2>Componentes de terceiros (declarados)</h2>
@@ -2016,7 +2025,8 @@ function configOverlayAtual(){
     metricas:{ fps:$("o-m-fps").checked, frametime:$("o-m-frametime").checked,
       grafico:$("o-m-grafico").checked, cpu:$("o-m-cpu").checked,
       gpu:$("o-m-gpu").checked, ram:$("o-m-ram").checked,
-      vram:$("o-m-vram").checked, clocks:$("o-m-clocks").checked },
+      vram:$("o-m-vram").checked, clocks:$("o-m-clocks").checked,
+      api_grafica:$("o-m-api").checked },
     atalho:$("o-atalho").value, atalho_captura:$("o-atalho-captura").value,
     so_jogo:$("o-so-jogo").checked
   };
@@ -2027,7 +2037,7 @@ function salvarOverlay(){
 }
 ["o-canto","o-tamanho","o-opacidade","o-atalho","o-atalho-captura","o-so-jogo",
  "o-m-fps","o-m-frametime","o-m-grafico","o-m-cpu","o-m-gpu","o-m-ram",
- "o-m-vram","o-m-clocks"].forEach(id=>{
+ "o-m-vram","o-m-clocks","o-m-api"].forEach(id=>{
   $(id).addEventListener("change", salvarOverlay);
 });
 $("o-opacidade").addEventListener("input", ()=>{
@@ -2048,7 +2058,8 @@ function renderOverlay(OV, CFG){
   $("o-ao-vivo").textContent = OV.jogo
     ? OV.jogo+" · "+(OV.fps===null||OV.fps===undefined?"medindo…":
         num(OV.fps,0)+" FPS · frametime "+num(OV.frametime_ms,2)+" ms"+
-        " · 1% low "+num(OV.low_1_fps,0)+" · 0,1% low "+num(OV.low_01_fps,0))
+        " · 1% low "+num(OV.low_1_fps,0)+" · 0,1% low "+num(OV.low_01_fps,0))+
+      (OV.api_grafica ? " · API: "+OV.api_grafica.texto : "")
     : "";
   const ocupado=["aguardando-uac","ativando"].includes(OV.estado);
   $("o-ativar").style.display = OV.estado==="ativo" ? "none" : "";
@@ -2090,6 +2101,7 @@ function renderOverlay(OV, CFG){
     $("o-m-ram").checked=m.ram!==false;
     $("o-m-vram").checked=m.vram!==false;
     $("o-m-clocks").checked=m.clocks!==false;
+    $("o-m-api").checked=m.api_grafica!==false;
   }
 }
 $("sobre-presentmon").addEventListener("click", e=>{ e.preventDefault(); enviar({cmd:"abrir-credito-presentmon"}); });

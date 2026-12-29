@@ -309,6 +309,31 @@ fn montar_dados() -> Option<(DadosDesenho, ConfigOverlay)> {
     let hardware = janela.hardware.lock().ok()?.clone();
     let m = &config.metricas;
     let mut linhas: Vec<(String, String)> = Vec::new();
+    if m.api_grafica {
+        linhas.push((
+            "API".into(),
+            comp.overlay
+                .api_grafica
+                .as_ref()
+                .map(|api| {
+                    // Versão curta para caber na janela; o texto
+                    // completo com a nota vai na página Overlay.
+                    let nota = api.nota.as_deref().unwrap_or("");
+                    if nota.contains("DXVK") {
+                        "DirectX 11 (DXVK→Vulkan)".into()
+                    } else if nota.contains("VKD3D") {
+                        "DirectX 12 (VKD3D→Vulkan)".into()
+                    } else if nota.contains("Zink") {
+                        "OpenGL (Zink→Vulkan)".into()
+                    } else if api.detectadas.len() > 1 {
+                        api.detectadas.join(" + ")
+                    } else {
+                        api.texto.clone()
+                    }
+                })
+                .unwrap_or_else(|| "API sem leitura".into()),
+        ));
+    }
     if m.frametime {
         linhas.push((
             "Frametime".into(),
