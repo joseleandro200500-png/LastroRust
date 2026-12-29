@@ -64,10 +64,12 @@ pub struct HardwareSensores {
     pub sensores: Vec<Sensor>,
 }
 
-/// Categoria que não respondeu ao Update dentro do limite e foi
-/// pulada (quarentena) nesta sessão pelo sidecar (0.3.2). A
-/// ausência é declarada e nomeada na página — nunca vira zero nem
-/// valor velho disfarçado de leitura.
+/// Categoria que não respondeu ao Update dentro do limite e está
+/// em quarentena no sidecar (0.3.2; desde a 0.9.11 com nova
+/// tentativa automática a cada 30 s, sem thread nova se a
+/// anterior segue pendurada — ao responder, volta ao quadro e o
+/// aviso some). A ausência é declarada e nomeada na página —
+/// nunca vira zero nem valor velho disfarçado de leitura.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwarePulado {
     pub nome: String,
@@ -123,12 +125,13 @@ pub fn aviso_puladas(puladas: &[HardwarePulado]) -> Option<String> {
         .map(|p| format!("{} ({})", p.nome, p.tipo))
         .collect();
     let verbo = if puladas.len() == 1 {
-        "não respondeu e foi pulada"
+        "não respondeu e está em quarentena por ora"
     } else {
-        "não responderam e foram puladas"
+        "não responderam e estão em quarentena por ora"
     };
     Some(format!(
-        "⚠ {} {verbo} nesta sessão — o resto dos sensores segue normal.",
+        "⚠ {} {verbo} — nova tentativa automática a cada 30 s; \
+         o resto dos sensores segue normal.",
         nomes.join(", ")
     ))
 }
@@ -5078,7 +5081,8 @@ mod testes {
         );
         let aviso = aviso_puladas(&quadro.puladas).unwrap();
         assert!(aviso.contains("SSSTC CL1-4D256 (Storage)"));
-        assert!(aviso.contains("foi pulada nesta sessão"));
+        assert!(aviso.contains("está em quarentena por ora"));
+        assert!(aviso.contains("nova tentativa automática a cada 30 s"));
         // Quadro antigo sem "puladas" continua válido, sem aviso.
         let antigo = quadro_exemplo();
         assert!(antigo.puladas.is_empty());

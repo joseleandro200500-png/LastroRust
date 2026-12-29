@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.10 — Edição Leandro
+# Lastro Rust 0.9.11 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,23 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.11 — quarentena de sensores tenta de novo
+
+Print do Leandro no notebook Dell (i5-8265U) na 0.9.10: sensores
+ativos, mas "Intel Core i5-8265U (Cpu) não respondeu e foi pulada
+nesta sessão" — a quarentena por categoria (0.3.2) era permanente
+na sessão, então um timeout passageiro (notebook quente/lento)
+matava a temperatura do CPU até reativar os sensores.
+
+Agora a categoria quarentenada **tenta de novo a cada 30 s**, sem
+bloquear o ciclo e **sem criar thread nova** se a tentativa
+anterior segue pendurada (no máximo uma thread pendurada por
+categoria, como antes). Se responder — mesmo atrasada — sai da
+quarentena, volta ao quadro e o aviso some da página Sensores,
+que agora diz "em quarentena por ora — nova tentativa automática
+a cada 30 s". Cada tentativa, retorno e permanência em
+quarentena vai para o log.
 
 ## Novidades da 0.9.10 — modelos de overlay
 
@@ -457,10 +474,11 @@ pendurava até o teto de 90 s sem nenhum quadro — algum hardware
 não responde ao Update. Agora cada categoria (CPU, placa-mãe,
 GPU, memória primeiro; Storage e controladores por último)
 atualiza em thread própria com limite (10 s na primeira leitura,
-5 s nas seguintes): quem estourar entra em quarentena na sessão,
-é pulada nos ciclos seguintes e a página Sensores avisa nomeando
-a peça ("X não respondeu e foi pulada nesta sessão"), enquanto o
-resto entrega quadro parcial normalmente. O log registra
+5 s nas seguintes): quem estourar entra em quarentena, é pulada
+nos ciclos seguintes (desde a 0.9.11, com nova tentativa
+automática a cada 30 s) e a página Sensores avisa nomeando a
+peça, enquanto o resto entrega quadro parcial normalmente. O
+log registra
 antes/depois de cada categoria na primeira leitura, com os ms.
 
 **Correção da 0.3.3:** o log do notebook provou que o problema

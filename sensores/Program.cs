@@ -1125,7 +1125,8 @@ namespace LastroSensores
             // pendurou até o teto de 90 s sem nenhum quadro —
             // algum hardware (suspeitos: Storage/SMART, controlador,
             // EC, SPD) não responde. Agora quem pendura entra em
-            // quarentena na sessão e o resto entrega quadro parcial.
+            // quarentena (com nova tentativa a cada 30 s desde a
+            // 0.9.11) e o resto entrega quadro parcial.
             var categorias = new List<CategoriaSensores>();
             foreach (IHardware hardware in computador.Hardware)
                 categorias.Add(new CategoriaSensores(hardware));
@@ -1293,8 +1294,53 @@ namespace LastroSensores
             foreach (CategoriaSensores categoria in categorias)
             {
                 if (_parar || !_querSensores) return;
-                if (categoria.Quarentena) continue;
                 string nome = categoria.Tipo + " — " + categoria.Nome;
+                if (categoria.Quarentena)
+                {
+                    // 0.9.11: quarentena não é mais permanente.
+                    // Tenta de novo a cada 30 s, sem bloquear o
+                    // ciclo e sem thread nova se a tentativa
+                    // anterior segue pendurada; se responder
+                    // (mesmo atrasada), sai da quarentena e volta
+                    // ao quadro já neste ciclo, e o aviso some.
+                    long agoraMs = _relogio.ElapsedMilliseconds;
+                    AcaoQuarentena acao = QuarentenaRetry.Decidir(
+                        categoria.TentativaEmAndamento,
+                        categoria.TentativaConcluiu,
+                        categoria.TentativaFalhaLogada,
+                        agoraMs,
+                        categoria.ProximaTentativaMs,
+                        categoria.TentativaInicioMs,
+                        LIMITE_UPDATE_PRIMEIRA_MS);
+                    if (acao == AcaoQuarentena.Respondeu)
+                    {
+                        long levouRetryMs =
+                            categoria.ConcluirTentativa(agoraMs);
+                        categoria.Quarentena = false;
+                        Log("SAIU DA QUARENTENA: " + nome +
+                            " respondeu (tentativa levou " +
+                            (levouRetryMs / 1000.0).ToString("0.0",
+                                CultureInfo.InvariantCulture) +
+                            "s) e voltou ao quadro");
+                    }
+                    else if (acao == AcaoQuarentena.TentarAgora)
+                    {
+                        Log("QUARENTENA: tentando de novo " + nome +
+                            "…");
+                        categoria.IniciarTentativa(agoraMs);
+                    }
+                    else if (acao == AcaoQuarentena.SeguePendurada)
+                    {
+                        categoria.TentativaFalhaLogada = true;
+                        categoria.ProximaTentativaMs =
+                            agoraMs + QuarentenaRetry.INTERVALO_MS;
+                        Log("QUARENTENA: " + nome + " segue sem " +
+                            "responder; nenhuma thread nova criada " +
+                            "(máx. 1 pendurada por categoria); " +
+                            "nova verificação em 30s");
+                    }
+                    continue;
+                }
                 _atualizandoNome = nome;
                 _atualizandoDesdeMs = _relogio.ElapsedMilliseconds;
                 if (primeiraLeitura)
@@ -1324,10 +1370,20 @@ namespace LastroSensores
                 }
                 else
                 {
+                    // A tentativa segue em andamento na thread da
+                    // categoria: se ela responder atrasada, a
+                    // quarentena cai sozinha no ciclo em que o
+                    // retorno for observado (0.9.11).
                     categoria.Quarentena = true;
+                    categoria.TentativaFalhaLogada = true;
+                    categoria.ProximaTentativaMs =
+                        _relogio.ElapsedMilliseconds +
+                        QuarentenaRetry.INTERVALO_MS;
                     Log("QUARENTENA: " + nome + " não respondeu em " +
-                        (limiteMs / 1000) + "s e foi pulada nesta " +
-                        "sessão; o resto dos sensores segue normal");
+                        (limiteMs / 1000) + "s e foi pulada por ora; " +
+                        "nova tentativa automática em 30s (sem " +
+                        "thread nova se seguir pendurada); o resto " +
+                        "dos sensores segue normal");
                 }
             }
             if (primeiraLeitura) _etapa = "primeira leitura dos sensores";
@@ -1344,8 +1400,9 @@ namespace LastroSensores
         // própria de Update. Se o Update pendurar, a thread fica
         // pendurada (background, morre com o processo), a
         // categoria entra em quarentena e nenhuma thread nova é
-        // criada para ela nos ciclos seguintes: no máximo uma
-        // thread pendurada por categoria.
+        // criada para ela: no máximo uma thread pendurada por
+        // categoria. Desde a 0.9.11 a quarentena tenta de novo a
+        // cada 30 s reusando a mesma thread (QuarentenaRetry).
         private sealed class CategoriaSensores
         {
             private static int _proximaOrdem;
@@ -1355,6 +1412,12 @@ namespace LastroSensores
             public readonly int Ordem;
             public volatile bool Quarentena;
             public volatile bool Atualizando;
+            // Estado da tentativa de retorno da quarentena
+            // (0.9.11), mexido só pela thread do ciclo.
+            public bool TentativaEmAndamento;
+            public bool TentativaFalhaLogada;
+            public long TentativaInicioMs;
+            public long ProximaTentativaMs;
             private volatile bool _encerrada;
             private readonly ManualResetEventSlim _pedido =
                 new ManualResetEventSlim(false);
@@ -1394,13 +1457,43 @@ namespace LastroSensores
                 }
             }
 
-            public bool AtualizarComLimite(int limiteMs, out long levouMs)
+            // Dispara um Update na thread da categoria sem
+            // bloquear. Só pode ser chamado sem tentativa em
+            // andamento (garante máx. 1 thread pendurada).
+            public void IniciarTentativa(long agoraMs)
             {
                 _pronto.Reset();
-                long inicio = _relogio.ElapsedMilliseconds;
+                TentativaInicioMs = agoraMs;
+                TentativaEmAndamento = true;
+                TentativaFalhaLogada = false;
                 _pedido.Set();
+            }
+
+            // A tentativa em andamento já terminou (a thread
+            // respondeu, mesmo atrasada)?
+            public bool TentativaConcluiu
+            {
+                get { return TentativaEmAndamento && _pronto.IsSet; }
+            }
+
+            // Fecha a tentativa concluída e devolve quanto ela
+            // levou no total.
+            public long ConcluirTentativa(long agoraMs)
+            {
+                TentativaEmAndamento = false;
+                return agoraMs - TentativaInicioMs;
+            }
+
+            public bool AtualizarComLimite(int limiteMs, out long levouMs)
+            {
+                long inicio = _relogio.ElapsedMilliseconds;
+                IniciarTentativa(inicio);
                 bool respondeu = _pronto.Wait(limiteMs);
                 levouMs = _relogio.ElapsedMilliseconds - inicio;
+                if (respondeu) TentativaEmAndamento = false;
+                // Sem resposta, TentativaEmAndamento segue true:
+                // a thread continua no Update e o retorno
+                // atrasado é observado pela quarentena (0.9.11).
                 return respondeu;
             }
 
