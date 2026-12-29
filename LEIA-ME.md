@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.6 — Edição Leandro
+# Lastro Rust 0.9.7 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,20 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.7 — parser do temp limit corrigido
+
+- **Print do Leandro (2026-12-28 22:18, 0.9.6):** "Tudo aplicado
+  e relido" nos demais itens, mas o temp limit seguiu desabilitado
+  com info/status `Some(0)` — ou seja, o NVAPI respondeu sucesso
+  e o nosso parser recusou.
+- **Causa:** no Info V2 das políticas térmicas o segundo campo é
+  **flags**, não count (layout publicado: NvAPIWrapper/NVFC). A
+  0.9.6 exigia 1..=4 nesse campo. A 0.9.7 pareia info×status pelo
+  mesmo índice (preferência ao controlador GPU; entrada única
+  plausível 40..110 °C vale com outro controlador), grava o alvo
+  na entrada pareada pelo helper e loga os campos crus uma vez
+  para diagnóstico.
 
 ## Novidades da 0.9.6 — temp limit pelas políticas térmicas
 

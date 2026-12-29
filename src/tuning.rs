@@ -142,22 +142,30 @@ pub fn faixa_ou_conservadora(
         _ => (conservadora, false),
     }
 }
-/// Políticas térmicas NVAPI (0.9.6): é o caminho que as
-/// ferramentas de OC usam para o temp limit — o limiar
-/// acústico do NVML não responde no GeForce/driver 621.61
-/// (nem elevado, print 0.9.5) e o SDK NVAPI público não tem
-/// setter de temp limit. IDs/layouts são fatos publicados
-/// pela comunidade (NvAPIWrapper, LGPL-3.0 — só os números,
-/// código nosso): ClientThermalPoliciesGetInfo 0xD258BB5,
-/// GetStatus 0xE9C425A1, SetStatus 0x34C0B13D. Info V2
-/// (104 B): versão u32, count u8 em +4, entradas de 24 B em
-/// +8 (controller i32, desconhecido, min/default/max em
-/// °C×256, desconhecido). Status V2 (56 B): versão, count
-/// u32 em +4, entradas de 12 B em +8 (controller, alvo
-/// °C×256, pstate). Controller GPU = 1.
+/// Políticas térmicas NVAPI (0.9.6, parser corrigido na
+/// 0.9.7): é o caminho que as ferramentas de OC usam para o
+/// temp limit — o limiar acústico do NVML não responde no
+/// GeForce/driver 621.61 (nem elevado, print 0.9.5) e o SDK
+/// NVAPI público não tem setter de temp limit. IDs/layouts
+/// são fatos publicados pela comunidade (NvAPIWrapper
+/// LGPL-3.0 e NVFC — só os números, código nosso):
+/// ClientThermalPoliciesGetInfo 0xD258BB5, GetStatus
+/// 0xE9C425A1, SetStatus 0x34C0B13D. Só existe layout V2
+/// publicado: Info (104 B) versão u32, flags u32 em +4
+/// (NÃO é count — era o bug da 0.9.6: exigíamos 1..=4 nesse
+/// campo e o driver devolveu sucesso com flags fora disso,
+/// print 22:18 info/status Some(0)), entradas de 24 B em +8
+/// (controller, desconhecido, min/default/max em °C×256,
+/// flags). Status (56 B): versão, count u32 em +4, entradas
+/// de 12 B em +8 (controller, alvo °C×256, flags/pstate).
+/// Controller GPU_INTERNAL = 1. O pareamento info×status é
+/// pelo mesmo índice (como o NVFC faz), com preferência ao
+/// controlador GPU; entrada única plausível vale mesmo com
+/// outro controlador. Plausível = 40..=110 °C.
 pub const TERMICA_INFO_TAM: usize = 104;
 pub const TERMICA_STATUS_TAM: usize = 56;
 pub const TERMICA_CONTROLADOR_GPU: i32 = 1;
+pub const TERMICA_PLAUSIVEL_C: (i32, i32) = (40, 110);
 
 fn ler_i32_puro(buffer: &[u8], offset: usize) -> Option<i32> {
     buffer
@@ -165,65 +173,163 @@ fn ler_i32_puro(buffer: &[u8], offset: usize) -> Option<i32> {
         .map(|b| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
 }
 
-/// (atual °C, faixa °C) das políticas térmicas, ou None se o
-/// layout não fechar (count fora de 1..=4, sem entrada do
-/// controlador GPU, valores implausíveis) — lixo de layout
-/// desabilita, nunca vira número inventado.
-pub fn temp_limit_de_politicas(info: &[u8], status: &[u8]) -> Option<(i32, (i32, i32))> {
+fn graus256(cru: i32) -> i32 {
+    cru >> 8
+}
+
+fn plausivel_c(valor: i32) -> bool {
+    (TERMICA_PLAUSIVEL_C.0..=TERMICA_PLAUSIVEL_C.1).contains(&valor)
+}
+
+/// Entrada do Info: (controller, min, default, max) em °C.
+fn entrada_info(info: &[u8], i: usize) -> Option<(i32, i32, i32, i32)> {
+    let base = 8 + i * 24;
+    Some((
+        ler_i32_puro(info, base)?,
+        graus256(ler_i32_puro(info, base + 8)?),
+        graus256(ler_i32_puro(info, base + 12)?),
+        graus256(ler_i32_puro(info, base + 16)?),
+    ))
+}
+
+/// Entrada do Status: (controller, alvo °C).
+fn entrada_status(status: &[u8], i: usize) -> Option<(i32, i32)> {
+    let base = 8 + i * 12;
+    Some((
+        ler_i32_puro(status, base)?,
+        graus256(ler_i32_puro(status, base + 4)?),
+    ))
+}
+
+fn info_plausivel(e: &(i32, i32, i32, i32)) -> bool {
+    plausivel_c(e.1) && plausivel_c(e.3) && e.1 <= e.3
+}
+
+fn status_plausivel(e: &(i32, i32)) -> bool {
+    plausivel_c(e.1)
+}
+
+/// Índice da entrada do temp limit, pareando info×status:
+/// 1) mesmo índice com controlador GPU nos dois e plausível;
+/// 2) controlador GPU no status com info plausível no mesmo
+///    índice; 3) mesmo controlador nos dois, plausível;
+/// 4) entrada plausível única dos dois lados (mesmo índice
+///    ou não). Sem pareamento plausível = None.
+pub fn indice_entrada_termica(info: &[u8], status: &[u8]) -> Option<usize> {
     if info.len() < TERMICA_INFO_TAM || status.len() < TERMICA_STATUS_TAM {
         return None;
     }
-    let count_info = *info.get(4)? as usize;
-    let count_status = ler_i32_puro(status, 4)? as usize;
-    if !(1..=4).contains(&count_info) || !(1..=4).contains(&count_status) {
-        return None;
-    }
-    let mut faixa = None;
-    for i in 0..count_info {
-        let base = 8 + i * 24;
-        if ler_i32_puro(info, base)? == TERMICA_CONTROLADOR_GPU {
-            let min = ler_i32_puro(info, base + 8)? >> 8;
-            let max = ler_i32_puro(info, base + 16)? >> 8;
-            faixa = faixa_efetiva(Some((min, max)), TEMP_LIMIT_LIMITES_C);
+    let infos: Vec<Option<(i32, i32, i32, i32)>> =
+        (0..4).map(|i| entrada_info(info, i)).collect();
+    let count_status = ler_i32_puro(status, 4).unwrap_or(0);
+    let n_status = if (1..=4).contains(&count_status) {
+        count_status as usize
+    } else {
+        4
+    };
+    let statuses: Vec<Option<(i32, i32)>> =
+        (0..n_status).map(|i| entrada_status(status, i)).collect();
+    let par_ok = |i: usize, j: usize| -> bool {
+        match (infos.get(i).copied().flatten(), statuses.get(j).copied().flatten()) {
+            (Some(inf), Some(st)) => info_plausivel(&inf) && status_plausivel(&st),
+            _ => false,
         }
-    }
-    let mut atual = None;
-    for i in 0..count_status {
-        let base = 8 + i * 12;
-        if ler_i32_puro(status, base)? == TERMICA_CONTROLADOR_GPU {
-            atual = Some(ler_i32_puro(status, base + 4)? >> 8);
-        }
-    }
-    match (atual, faixa) {
-        (Some(atual), Some(faixa))
-            if (TEMP_LIMIT_LIMITES_C.0..=TEMP_LIMIT_LIMITES_C.1).contains(&atual) =>
+    };
+    // 1) GPU nos dois, mesmo índice.
+    for i in 0..n_status {
+        if par_ok(i, i)
+            && infos[i].map(|e| e.0) == Some(TERMICA_CONTROLADOR_GPU)
+            && statuses[i].map(|e| e.0) == Some(TERMICA_CONTROLADOR_GPU)
         {
-            Some((atual, faixa))
+            return Some(i);
         }
-        _ => None,
+    }
+    // 2) GPU no status, info plausível no mesmo índice.
+    for i in 0..n_status {
+        if par_ok(i, i) && statuses[i].map(|e| e.0) == Some(TERMICA_CONTROLADOR_GPU) {
+            return Some(i);
+        }
+    }
+    // 3) Mesmo controlador, mesmo índice.
+    for i in 0..n_status {
+        if par_ok(i, i) && infos[i].map(|e| e.0) == statuses[i].map(|e| e.0) {
+            return Some(i);
+        }
+    }
+    // 4) Única entrada plausível de cada lado.
+    let infos_ok: Vec<usize> = (0..4)
+        .filter(|&i| infos[i].map(|e| info_plausivel(&e)).unwrap_or(false))
+        .collect();
+    let status_ok: Vec<usize> = (0..n_status)
+        .filter(|&i| statuses[i].map(|e| status_plausivel(&e)).unwrap_or(false))
+        .collect();
+    if infos_ok.len() == 1 && status_ok.len() == 1 {
+        return Some(status_ok[0]);
+    }
+    None
+}
+
+/// (atual °C, faixa °C) das políticas térmicas. A faixa é a
+/// do Info pareado, presa aos limites duros; se o Info
+/// pareado não for o do mesmo índice, usa o único plausível.
+pub fn temp_limit_de_politicas(info: &[u8], status: &[u8]) -> Option<(i32, (i32, i32))> {
+    let idx = indice_entrada_termica(info, status)?;
+    let atual = entrada_status(status, idx)?.1;
+    let faixa_info = entrada_info(info, idx)
+        .filter(|e| info_plausivel(e))
+        .or_else(|| {
+            let ok: Vec<_> = (0..4)
+                .filter_map(|i| entrada_info(info, i))
+                .filter(|e| info_plausivel(e))
+                .collect();
+            if ok.len() == 1 { ok.first().copied() } else { None }
+        })?;
+    let faixa = faixa_efetiva(Some((faixa_info.1, faixa_info.3)), TEMP_LIMIT_LIMITES_C)?;
+    if plausivel_c(atual) {
+        Some((atual, faixa))
+    } else {
+        None
     }
 }
 
-/// Grava o alvo (°C×256) na entrada do controlador GPU do
-/// buffer de status lido (RMW: count, pstate e demais
-/// entradas intactos). False se não houver essa entrada.
-pub fn gravar_alvo_termico(status: &mut [u8], alvo_c: i32) -> bool {
-    if status.len() < TERMICA_STATUS_TAM {
-        return false;
-    }
-    let count = match ler_i32_puro(status, 4) {
-        Some(c) if (1..=4).contains(&c) => c as usize,
-        _ => return false,
-    };
-    for i in 0..count {
-        let base = 8 + i * 12;
-        if ler_i32_puro(status, base) == Some(TERMICA_CONTROLADOR_GPU) {
-            status[base + 4..base + 8]
-                .copy_from_slice(&(alvo_c * 256).to_le_bytes());
-            return true;
+/// Resumo cru das políticas para o log (diagnóstico quando o
+/// parser recusar de novo): versão/flags/count e as 4
+/// entradas dos dois buffers, valores já em °C.
+pub fn resumo_politicas_cru(info: &[u8], status: &[u8]) -> String {
+    let mut partes = vec![format!(
+        "info versao={:#010x} flags={:#010x}",
+        ler_i32_puro(info, 0).unwrap_or(0) as u32,
+        ler_i32_puro(info, 4).unwrap_or(0) as u32
+    )];
+    for i in 0..4 {
+        if let Some((c, min, def, max)) = entrada_info(info, i) {
+            partes.push(format!("info[{i}] ctrl={c} min={min} def={def} max={max}"));
         }
     }
-    false
+    partes.push(format!(
+        "status versao={:#010x} count={}",
+        ler_i32_puro(status, 0).unwrap_or(0) as u32,
+        ler_i32_puro(status, 4).unwrap_or(0)
+    ));
+    for i in 0..4 {
+        if let Some((c, alvo)) = entrada_status(status, i) {
+            partes.push(format!("status[{i}] ctrl={c} alvo={alvo}"));
+        }
+    }
+    partes.join("; ")
+}
+
+/// Grava o alvo (°C×256) na entrada pareada do buffer de
+/// status lido (RMW: count, flags/pstate e demais entradas
+/// intactos). False se não houver pareamento plausível.
+pub fn gravar_alvo_termico(info: &[u8], status: &mut [u8], alvo_c: i32) -> bool {
+    let idx = match indice_entrada_termica(info, status) {
+        Some(i) => i,
+        None => return false,
+    };
+    let base = 8 + idx * 12;
+    status[base + 4..base + 8].copy_from_slice(&(alvo_c * 256).to_le_bytes());
+    true
 }
 
 /// Falhas seguidas de escrita no tick do fan antes de desistir
@@ -1603,7 +1709,15 @@ mod win {
             let codigo_status =
                 self.chamar_codigo(ID_TERMICA_GET_STATUS, &mut status);
             let lido = if codigo_info == Some(0) && codigo_status == Some(0) {
-                temp_limit_de_politicas(&info, &status)
+                let lido = temp_limit_de_politicas(&info, &status);
+                static LOG_CRU: std::sync::Once = std::sync::Once::new();
+                LOG_CRU.call_once(|| {
+                    crate::log(&format!(
+                        "tuning temp limit politicas cru: {}; parse={lido:?}",
+                        resumo_politicas_cru(&info, &status)
+                    ));
+                });
+                lido
             } else {
                 None
             };
@@ -1613,10 +1727,13 @@ mod win {
         /// Escreve o temp limit via SetThermalPoliciesStatus
         /// (RMW do status lido). Erro visível com código.
         fn escrever_temp_limit_politicas(&self, alvo_c: i32) -> Result<(), String> {
+            let mut info = vec![0u8; TERMICA_INFO_TAM];
+            gravar_u32(&mut info, 0, versao(2, TERMICA_INFO_TAM));
+            self.chamar(ID_TERMICA_GET_INFO, &mut info)?;
             let mut status = vec![0u8; TERMICA_STATUS_TAM];
             gravar_u32(&mut status, 0, versao(2, TERMICA_STATUS_TAM));
             self.chamar(ID_TERMICA_GET_STATUS, &mut status)?;
-            if !gravar_alvo_termico(&mut status, alvo_c) {
+            if !gravar_alvo_termico(&info, &mut status, alvo_c) {
                 return Err(
                     "políticas térmicas sem entrada do controlador GPU — nada escrito"
                         .into(),
@@ -4588,36 +4705,102 @@ mod testes {
         );
     }
 
+    fn fixture_termica(
+        versao_info: u32,
+        flags_info: u32,
+        ctrl: i32,
+        min: i32,
+        def: i32,
+        max: i32,
+        atual: i32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut info = vec![0u8; TERMICA_INFO_TAM];
+        info[0..4].copy_from_slice(&versao_info.to_le_bytes());
+        info[4..8].copy_from_slice(&flags_info.to_le_bytes());
+        info[8..12].copy_from_slice(&ctrl.to_le_bytes());
+        info[16..20].copy_from_slice(&(min * 256).to_le_bytes());
+        info[20..24].copy_from_slice(&(def * 256).to_le_bytes());
+        info[24..28].copy_from_slice(&(max * 256).to_le_bytes());
+        let mut status = vec![0u8; TERMICA_STATUS_TAM];
+        status[0..4].copy_from_slice(&((2u32 << 16) | 56).to_le_bytes());
+        status[4..8].copy_from_slice(&1i32.to_le_bytes());
+        status[8..12].copy_from_slice(&ctrl.to_le_bytes());
+        status[12..16].copy_from_slice(&(atual * 256).to_le_bytes());
+        (info, status)
+    }
+
     #[test]
     fn temp_limit_politicas_parse_e_alvo() {
-        let mut info = vec![0u8; TERMICA_INFO_TAM];
-        info[4] = 1;
-        info[8..12].copy_from_slice(&1i32.to_le_bytes());
-        info[16..20].copy_from_slice(&(65 * 256i32).to_le_bytes());
-        info[20..24].copy_from_slice(&(83 * 256i32).to_le_bytes());
-        info[24..28].copy_from_slice(&(90 * 256i32).to_le_bytes());
-        let mut status = vec![0u8; TERMICA_STATUS_TAM];
-        status[4..8].copy_from_slice(&1i32.to_le_bytes());
-        status[8..12].copy_from_slice(&1i32.to_le_bytes());
-        status[12..16].copy_from_slice(&(83 * 256i32).to_le_bytes());
+        // V2 canonico (unico layout publicado): flags com
+        // count no byte baixo, controlador GPU=1.
+        let (info, mut status) =
+            fixture_termica((2 << 16) | 104, 1, 1, 65, 83, 90, 83);
         assert_eq!(
             temp_limit_de_politicas(&info, &status),
             Some((83, (65, 90)))
         );
-        // RMW do alvo preserva count/controller/pstate.
-        assert!(gravar_alvo_termico(&mut status, 75));
+        // RMW do alvo preserva count/controller/flags.
+        assert!(gravar_alvo_termico(&info, &mut status, 75));
         assert_eq!(
             temp_limit_de_politicas(&info, &status),
             Some((75, (65, 90)))
         );
-        // Lixo de layout: count absurdo / sem controlador GPU.
-        let mut lixo = info.clone();
-        lixo[4] = 9;
-        assert_eq!(temp_limit_de_politicas(&lixo, &status), None);
-        let mut sem_gpu = status.clone();
-        sem_gpu[8..12].copy_from_slice(&2i32.to_le_bytes());
-        assert_eq!(temp_limit_de_politicas(&info, &sem_gpu), None);
-        assert!(!gravar_alvo_termico(&mut sem_gpu, 70));
+        // Caso real 0.9.6 (print 22:18): GetInfo/GetStatus
+        // sucesso, mas flags do Info fora de 1..=4 (flags=0
+        // ou bits altos) — nao pode recusar.
+        for flags in [0u32, 0x8000_0000, 0xFFFF_FFFF, 7] {
+            let (info, status) =
+                fixture_termica((2 << 16) | 104, flags, 1, 65, 83, 90, 83);
+            assert_eq!(
+                temp_limit_de_politicas(&info, &status),
+                Some((83, (65, 90))),
+                "flags={flags:#x}"
+            );
+        }
+        // Palavra de versao V1/V3 no mesmo layout V2: o
+        // driver respondeu sucesso, parser nao depende dela.
+        for v in [1u32, 3] {
+            let (info, status) =
+                fixture_termica((v << 16) | 104, 0, 1, 65, 83, 90, 83);
+            assert_eq!(
+                temp_limit_de_politicas(&info, &status),
+                Some((83, (65, 90))),
+                "versao={v}"
+            );
+        }
+        // Entrada unica plausivel com outro controlador.
+        let (info, mut status) =
+            fixture_termica((2 << 16) | 104, 0, 9, 60, 80, 88, 80);
+        assert_eq!(
+            temp_limit_de_politicas(&info, &status),
+            Some((80, (60, 88)))
+        );
+        assert!(gravar_alvo_termico(&info, &mut status, 70));
+        assert_eq!(
+            temp_limit_de_politicas(&info, &status),
+            Some((70, (60, 88)))
+        );
+        // Faixa larga plausivel presa aos limites duros.
+        let (info, status) =
+            fixture_termica((2 << 16) | 104, 0, 1, 40, 83, 110, 83);
+        assert_eq!(
+            temp_limit_de_politicas(&info, &status),
+            Some((83, (50, 100)))
+        );
+        // Lixo de layout: valores implausiveis recusam.
+        let (info, status) =
+            fixture_termica((2 << 16) | 104, 0, 1, 0, 0, 0, 0);
+        assert_eq!(temp_limit_de_politicas(&info, &status), None);
+        let (info, mut status) =
+            fixture_termica((2 << 16) | 104, 0, 1, 65, 83, 90, 500);
+        assert_eq!(temp_limit_de_politicas(&info, &status), None);
+        assert!(!gravar_alvo_termico(&info, &mut status, 70));
+        // Resumo cru nomeia os campos para o log.
+        let (info, status) =
+            fixture_termica((2 << 16) | 104, 0, 1, 65, 83, 90, 83);
+        let resumo = resumo_politicas_cru(&info, &status);
+        assert!(resumo.contains("info[0] ctrl=1 min=65 def=83 max=90"));
+        assert!(resumo.contains("status[0] ctrl=1 alvo=83"));
     }
 
     #[test]
