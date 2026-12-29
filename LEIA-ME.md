@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.9 — Edição Leandro
+# Lastro Rust 0.9.10 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,28 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.10 — modelos de overlay
+
+Pedido do Leandro: "incluir os modelos de overlay". Na página
+Overlay, seletor com prévia e descrição curta; trocar aplica ao
+vivo, sem reiniciar o overlay nem pedir UAC de novo, e fica salvo
+em `dados.json` (config antiga sem o campo abre no Completo):
+
+- **Completo** — o de sempre: jogo, API, FPS grande, frametime +
+  lows, CPU/GPU/RAM/VRAM/clocks e gráfico de frametime.
+- **Compacto** — bloco menor: FPS, frametime (com 1% low) e
+  CPU/GPU uso+temp em linhas curtas, sem gráfico.
+- **Mínimo** — só FPS, com a API gráfica pequena embaixo.
+- **Barra horizontal** — faixa fina em uma linha no canto
+  escolhido: FPS · frametime · CPU · GPU · RAM (e a API, se
+  ligada), presa à largura do monitor do jogo.
+
+Canto, tamanho, opacidade e atalhos continuam valendo em todos os
+modelos; os toggles de métricas valem dentro de cada modelo no
+que ele mostra (gráfico/VRAM/clocks só no Completo, por exemplo).
+A janela nativa redimensiona por modelo sem roubar foco nem
+clique, com escala por DPI × tamanho como antes.
 
 ## Novidades da 0.9.9 — API gráfica do jogo no overlay
 

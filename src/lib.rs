@@ -1303,6 +1303,7 @@ mod testes {
             vidro_liquid: false,
             notebook_fan: notebook_fan::NotebookFanConfig::default(),
         };
+        config.overlay.modelo = "barra".into();
         config.overlay.canto = "inferior-direito".into();
         config.overlay.opacidade = 0.5;
         config.overlay.atalho = "Ctrl+Alt+O".into();
@@ -1318,6 +1319,7 @@ mod testes {
         assert!((lida.preco_kwh - 1.23).abs() < 1e-9);
         assert_eq!(lida.alerta_gpu_c, 80.0);
         assert_eq!(lida.alerta_disco_pct, 92.0);
+        assert_eq!(lida.overlay.modelo, "barra");
         assert_eq!(lida.overlay.canto, "inferior-direito");
         assert_eq!(lida.overlay.opacidade, 0.5);
         assert_eq!(lida.overlay.atalho, "Ctrl+Alt+O");
@@ -1339,6 +1341,8 @@ mod testes {
         assert_eq!(antiga.overlay.atalho, "Ctrl+Shift+O");
         // Sem o campo api_grafica (0.9.8-): métrica ligada.
         assert!(antiga.overlay.metricas.api_grafica);
+        // Sem o campo modelo (0.9.9-): modelo completo.
+        assert_eq!(antiga.overlay.modelo, "completo");
         // Sem o campo fans: padrão seguro, nada reaplicado sozinho.
         assert!(antiga.fans.salvos.is_empty());
         assert!(!antiga.fans.reaplicar_ao_ativar);

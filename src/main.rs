@@ -992,7 +992,8 @@ impl App {
                 match resultado {
                     Ok(()) => {
                         core::log(&format!(
-                            "overlay: configurações salvas (canto {},                              tamanho {}, opacidade {}, atalho {},                              captura {}, só jogo {})",
+                            "overlay: configurações salvas (modelo {}, canto {},                              tamanho {}, opacidade {}, atalho {},                              captura {}, só jogo {})",
+                            overlay.modelo,
                             overlay.canto,
                             overlay.tamanho,
                             overlay.opacidade,

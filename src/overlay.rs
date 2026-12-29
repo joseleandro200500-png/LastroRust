@@ -93,9 +93,18 @@ pub const CANTOS_OVERLAY: &[&str] = &[
     "inferior-direito",
 ];
 pub const TAMANHOS_OVERLAY: &[&str] = &["pequeno", "medio", "grande"];
+/// Modelos (presets) do overlay (0.9.10). "completo" é o desenho
+/// de sempre; os outros são blocos menores para quem quer menos
+/// tela ocupada. Os toggles de métricas continuam valendo dentro
+/// de cada modelo no que ele mostra (ex.: gráfico só existe no
+/// completo; RAM/VRAM/clocks não entram no compacto/mínimo).
+pub const MODELOS_OVERLAY: &[&str] = &["completo", "compacto", "minimo", "barra"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigOverlay {
+    /// Modelo de desenho; dados.json antigo sem o campo = completo.
+    #[serde(default = "modelo_padrao")]
+    pub modelo: String,
     #[serde(default = "canto_padrao")]
     pub canto: String,
     #[serde(default = "tamanho_padrao")]
@@ -114,6 +123,9 @@ pub struct ConfigOverlay {
     pub so_jogo: bool,
 }
 
+fn modelo_padrao() -> String {
+    "completo".into()
+}
 fn canto_padrao() -> String {
     "superior-esquerdo".into()
 }
@@ -133,6 +145,7 @@ fn atalho_captura_padrao() -> String {
 impl Default for ConfigOverlay {
     fn default() -> Self {
         ConfigOverlay {
+            modelo: modelo_padrao(),
             canto: canto_padrao(),
             tamanho: tamanho_padrao(),
             opacidade: opacidade_padrao(),
@@ -146,6 +159,9 @@ impl Default for ConfigOverlay {
 
 impl ConfigOverlay {
     pub fn validada(mut self) -> Self {
+        if !MODELOS_OVERLAY.contains(&self.modelo.as_str()) {
+            self.modelo = modelo_padrao();
+        }
         if !CANTOS_OVERLAY.contains(&self.canto.as_str()) {
             self.canto = canto_padrao();
         }
@@ -175,6 +191,104 @@ impl ConfigOverlay {
             _ => 1.0,
         }
     }
+
+    /// Modelo normalizado (desconhecido vira completo).
+    pub fn modelo(&self) -> &'static str {
+        match self.modelo.as_str() {
+            "compacto" => "compacto",
+            "minimo" => "minimo",
+            "barra" => "barra",
+            _ => "completo",
+        }
+    }
+}
+
+/// O modelo mostra esta métrica (antes do toggle do usuário)?
+/// Completo mostra tudo; compacto fica com FPS/frametime/API/
+/// CPU/GPU; mínimo só FPS + API; barra FPS/frametime/API/CPU/
+/// GPU/RAM em uma linha. Gráfico, VRAM e clocks só no completo.
+pub fn modelo_mostra(modelo: &str, metrica: &str) -> bool {
+    match modelo {
+        "compacto" => matches!(
+            metrica,
+            "fps" | "frametime" | "api_grafica" | "cpu" | "gpu"
+        ),
+        "minimo" => matches!(metrica, "fps" | "api_grafica"),
+        "barra" => matches!(
+            metrica,
+            "fps" | "frametime" | "api_grafica" | "cpu" | "gpu" | "ram"
+        ),
+        _ => true,
+    }
+}
+
+/// Dimensões da janela por modelo (lógica pura; a janela nativa
+/// só posiciona no canto e prende à área do monitor).
+/// `caracteres_barra` é o tamanho do texto da linha única da
+/// barra, para a faixa caber sem cortar.
+pub fn dimensoes_modelo(
+    modelo: &str,
+    escala: f64,
+    linhas: usize,
+    tem_fps: bool,
+    tem_grafico: bool,
+    tem_nota: bool,
+    caracteres_barra: usize,
+) -> (i32, i32) {
+    let escala = if escala.is_finite() && escala > 0.0 {
+        escala
+    } else {
+        1.0
+    };
+    let (largura, altura) = match modelo {
+        "compacto" => {
+            let mut altura = 12.0 + 19.0; // margem + título
+            if tem_fps {
+                altura += 30.0;
+            }
+            altura += linhas as f64 * 18.0;
+            if tem_nota {
+                altura += 17.0;
+            }
+            altura += 8.0;
+            (252.0, altura)
+        }
+        "minimo" => {
+            let mut altura = 10.0;
+            if tem_fps {
+                altura += 30.0;
+            }
+            altura += linhas as f64 * 16.0;
+            altura += 6.0;
+            (148.0, altura)
+        }
+        "barra" => {
+            // ~7,4 px por caractere a 13 px + respiro das bordas;
+            // faixa fina de uma linha, sem título nem gráfico.
+            let largura =
+                (caracteres_barra as f64 * 7.4 + 30.0).clamp(220.0, 980.0);
+            (largura, 34.0)
+        }
+        _ => {
+            let mut altura = 14.0 + 20.0; // margem + título
+            if tem_fps {
+                altura += 34.0;
+            }
+            altura += linhas as f64 * 19.0;
+            if tem_grafico {
+                altura += 52.0;
+            }
+            if tem_nota {
+                altura += 18.0;
+            }
+            altura += 10.0;
+            (320.0, altura)
+        }
+    };
+    (
+        (largura * escala).round() as i32,
+        (altura * escala).round() as i32,
+    )
 }
 
 /// (modificadores Win32, tecla virtual) de um atalho oferecido.
@@ -1332,6 +1446,7 @@ mod testes {
     #[test]
     fn config_overlay_validada() {
         let maluca = ConfigOverlay {
+            modelo: "gigante".into(),
             canto: "meio".into(),
             tamanho: "gigante".into(),
             opacidade: 5.0,
@@ -1340,6 +1455,8 @@ mod testes {
             ..ConfigOverlay::default()
         }
         .validada();
+        assert_eq!(maluca.modelo, "completo");
+        assert_eq!(maluca.modelo(), "completo");
         assert_eq!(maluca.canto, "superior-esquerdo");
         assert_eq!(maluca.tamanho, "medio");
         assert_eq!(maluca.opacidade, 1.0);
@@ -1350,6 +1467,68 @@ mod testes {
         assert_eq!(atalho_teclas("Ctrl+Shift+F11"), Some((0x6, 0x7A)));
         assert_eq!(atalho_teclas("F1"), None);
         assert_eq!(ConfigOverlay::default().escala(), 1.0);
+    }
+
+    #[test]
+    fn modelos_de_overlay() {
+        // dados.json antigo sem o campo modelo = completo.
+        let antiga: ConfigOverlay =
+            serde_json::from_str("{}").unwrap();
+        assert_eq!(antiga.modelo, "completo");
+        assert_eq!(antiga.modelo(), "completo");
+        for modelo in MODELOS_OVERLAY {
+            let config: ConfigOverlay = serde_json::from_str(
+                &format!("{{\"modelo\":\"{modelo}\"}}"),
+            )
+            .unwrap();
+            assert_eq!(config.validada().modelo(), *modelo);
+        }
+        // O que cada modelo mostra (toggle do usuário aplica depois).
+        for metrica in [
+            "fps", "frametime", "grafico", "cpu", "gpu", "ram",
+            "vram", "clocks", "api_grafica",
+        ] {
+            assert!(modelo_mostra("completo", metrica), "{metrica}");
+        }
+        assert!(modelo_mostra("compacto", "cpu"));
+        assert!(modelo_mostra("compacto", "gpu"));
+        assert!(!modelo_mostra("compacto", "grafico"));
+        assert!(!modelo_mostra("compacto", "ram"));
+        assert!(!modelo_mostra("compacto", "vram"));
+        assert!(!modelo_mostra("compacto", "clocks"));
+        assert!(modelo_mostra("minimo", "fps"));
+        assert!(modelo_mostra("minimo", "api_grafica"));
+        assert!(!modelo_mostra("minimo", "frametime"));
+        assert!(!modelo_mostra("minimo", "cpu"));
+        assert!(modelo_mostra("barra", "ram"));
+        assert!(!modelo_mostra("barra", "vram"));
+        assert!(!modelo_mostra("barra", "grafico"));
+        // Dimensões: completo é o bloco de sempre; os outros são
+        // menores; barra é faixa fina que cresce com o texto.
+        let completo = dimensoes_modelo("completo", 1.0, 7, true, true, false, 0);
+        assert_eq!(completo.0, 320);
+        let compacto = dimensoes_modelo("compacto", 1.0, 4, true, false, false, 0);
+        assert!(compacto.0 < completo.0 && compacto.1 < completo.1);
+        let minimo = dimensoes_modelo("minimo", 1.0, 1, true, false, false, 0);
+        assert!(minimo.0 < compacto.0 && minimo.1 < compacto.1);
+        let barra_curta = dimensoes_modelo("barra", 1.0, 0, true, false, false, 30);
+        let barra_longa = dimensoes_modelo("barra", 1.0, 0, true, false, false, 80);
+        assert_eq!(barra_curta.1, 34);
+        assert!(barra_longa.0 > barra_curta.0);
+        assert!(barra_longa.1 < minimo.1);
+        // Escala (tamanho × DPI) multiplica; escala inválida não quebra.
+        let grande = dimensoes_modelo("minimo", 2.0, 1, true, false, false, 0);
+        assert_eq!(grande, (minimo.0 * 2, minimo.1 * 2));
+        assert_eq!(
+            dimensoes_modelo("minimo", f64::NAN, 1, true, false, false, 0),
+            minimo
+        );
+        // Sem FPS (toggle desligado) o bloco encolhe em todo modelo.
+        for modelo in ["completo", "compacto", "minimo"] {
+            let com = dimensoes_modelo(modelo, 1.0, 2, true, false, false, 0);
+            let sem = dimensoes_modelo(modelo, 1.0, 2, false, false, false, 0);
+            assert!(sem.1 < com.1, "{modelo}");
+        }
     }
 
     #[test]

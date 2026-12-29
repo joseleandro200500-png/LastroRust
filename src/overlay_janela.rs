@@ -4,7 +4,10 @@
 //! Os dados vêm do estado compartilhado do componente elevado
 //! (quadros do PresentMon) e da coleta normal (hardware).
 
-use lastro_rust::overlay::{atalho_teclas, ConfigOverlay, EstadoOverlay};
+use lastro_rust::overlay::{
+    atalho_teclas, dimensoes_modelo, modelo_mostra, ConfigOverlay,
+    EstadoOverlay,
+};
 use lastro_rust::sensores::EstadoCompartilhado;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -207,6 +210,13 @@ extern "system" {
     fn ValidateRect(janela: Handle, ret: *const Retangulo) -> i32;
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ExtensaoTexto {
+    largura: i32,
+    altura: i32,
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateCompatibleDC(dc: Handle) -> Handle;
@@ -234,6 +244,12 @@ extern "system" {
     fn SetBkMode(dc: Handle, modo: i32) -> i32;
     fn SetTextColor(dc: Handle, cor: u32) -> u32;
     fn TextOutW(dc: Handle, x: i32, y: i32, texto: *const u16, tamanho: i32) -> i32;
+    fn GetTextExtentPoint32W(
+        dc: Handle,
+        texto: *const u16,
+        tamanho: i32,
+        extensao: *mut ExtensaoTexto,
+    ) -> i32;
     fn CreateFontW(
         altura: i32,
         largura: i32,
@@ -277,9 +293,13 @@ fn cor(r: u32, g: u32, b: u32) -> u32 {
 }
 
 struct DadosDesenho {
+    /// Modelo de desenho (0.9.10): completo/compacto/minimo/barra.
+    modelo: &'static str,
     titulo: String,
     fps_texto: Option<String>,
     linhas: Vec<(String, String)>,
+    /// Segmentos da linha única do modelo barra.
+    segmentos: Vec<String>,
     grafico: Vec<f64>,
     nota: Option<String>,
     capturando: bool,
@@ -292,6 +312,46 @@ fn numero(valor: Option<f64>, casas: usize, sufixo: &str) -> String {
             lastro_rust::formatar_numero(v, casas)
         ),
         None => "sem leitura".into(),
+    }
+}
+
+fn api_curta(comp: &EstadoCompartilhado) -> String {
+    comp.overlay
+        .api_grafica
+        .as_ref()
+        .map(|api| {
+            // Versão curta para caber na janela; o texto
+            // completo com a nota vai na página Overlay.
+            let nota = api.nota.as_deref().unwrap_or("");
+            if nota.contains("DXVK") {
+                "DirectX 11 (DXVK→Vulkan)".into()
+            } else if nota.contains("VKD3D") {
+                "DirectX 12 (VKD3D→Vulkan)".into()
+            } else if nota.contains("Zink") {
+                "OpenGL (Zink→Vulkan)".into()
+            } else if api.detectadas.len() > 1 {
+                api.detectadas.join(" + ")
+            } else {
+                api.texto.clone()
+            }
+        })
+        .unwrap_or_else(|| "API sem leitura".into())
+}
+
+fn truncar(texto: &str, maximo: usize) -> String {
+    if texto.chars().count() <= maximo {
+        texto.to_string()
+    } else {
+        let corte: String = texto.chars().take(maximo - 1).collect();
+        format!("{corte}…")
+    }
+}
+
+/// Número curto da barra: ausência é "—", nunca zero inventado.
+fn numero_barra(valor: Option<f64>, casas: usize, sufixo: &str) -> String {
+    match valor {
+        Some(v) => format!("{}{sufixo}", lastro_rust::formatar_numero(v, casas)),
+        None => "—".into(),
     }
 }
 
@@ -308,100 +368,145 @@ fn montar_dados() -> Option<(DadosDesenho, ConfigOverlay)> {
     let jogo = comp.overlay.jogo.clone()?;
     let hardware = janela.hardware.lock().ok()?.clone();
     let m = &config.metricas;
+    let modelo = config.modelo();
+    // Toggle do usuário E o modelo mostra a métrica.
+    let mostra = |metrica: &str, ligado: bool| {
+        ligado && modelo_mostra(modelo, metrica)
+    };
     let mut linhas: Vec<(String, String)> = Vec::new();
-    if m.api_grafica {
-        linhas.push((
-            "API".into(),
-            comp.overlay
-                .api_grafica
-                .as_ref()
-                .map(|api| {
-                    // Versão curta para caber na janela; o texto
-                    // completo com a nota vai na página Overlay.
-                    let nota = api.nota.as_deref().unwrap_or("");
-                    if nota.contains("DXVK") {
-                        "DirectX 11 (DXVK→Vulkan)".into()
-                    } else if nota.contains("VKD3D") {
-                        "DirectX 12 (VKD3D→Vulkan)".into()
-                    } else if nota.contains("Zink") {
-                        "OpenGL (Zink→Vulkan)".into()
-                    } else if api.detectadas.len() > 1 {
-                        api.detectadas.join(" + ")
-                    } else {
-                        api.texto.clone()
-                    }
-                })
-                .unwrap_or_else(|| "API sem leitura".into()),
-        ));
+    let mut segmentos: Vec<String> = Vec::new();
+    let fps_texto = if mostra("fps", m.fps) {
+        Some(numero(comp.overlay.fps, 0, " FPS"))
+    } else {
+        None
+    };
+    if modelo == "barra" {
+        if let Some(fps) = &fps_texto {
+            segmentos.push(fps.clone());
+        }
+        if mostra("frametime", m.frametime) {
+            segmentos.push(numero_barra(comp.overlay.frametime_ms, 2, " ms"));
+        }
+        if mostra("cpu", m.cpu) {
+            segmentos.push(format!(
+                "CPU {} {}",
+                numero_barra(hardware.cpu_pct, 0, "%"),
+                numero_barra(hardware.cpu_temp, 0, "°C")
+            ));
+        }
+        if mostra("gpu", m.gpu) {
+            segmentos.push(format!(
+                "GPU {} {}",
+                numero_barra(hardware.gpu_uso_pct, 0, "%"),
+                numero_barra(hardware.gpu_temp_c, 0, "°C")
+            ));
+        }
+        if mostra("ram", m.ram) {
+            segmentos.push(format!(
+                "RAM {}",
+                numero_barra(hardware.ram_pct, 0, "%")
+            ));
+        }
+        if mostra("api_grafica", m.api_grafica) {
+            segmentos.push(api_curta(&comp));
+        }
+        if comp.overlay.captura_ativa {
+            segmentos.push("● CAPTURA".into());
+        }
+        if segmentos.is_empty() {
+            segmentos.push("overlay".into());
+        }
+    } else {
+        if mostra("api_grafica", m.api_grafica) {
+            // No mínimo a API vai pequena, sem rótulo, sob o FPS.
+            let rotulo = if modelo == "minimo" { "" } else { "API" };
+            linhas.push((rotulo.into(), api_curta(&comp)));
+        }
+        if mostra("frametime", m.frametime) {
+            let valor = if modelo == "compacto" {
+                format!(
+                    "{}  (1% {})",
+                    numero(comp.overlay.frametime_ms, 2, " ms"),
+                    numero(comp.overlay.low_1_fps, 0, " FPS")
+                )
+            } else {
+                format!(
+                    "{}  (1% {} · 0,1% {})",
+                    numero(comp.overlay.frametime_ms, 2, " ms"),
+                    numero(comp.overlay.low_1_fps, 0, " FPS"),
+                    numero(comp.overlay.low_01_fps, 0, " FPS")
+                )
+            };
+            linhas.push(("Frametime".into(), valor));
+        }
+        if mostra("cpu", m.cpu) {
+            linhas.push((
+                "CPU".into(),
+                format!(
+                    "{} · {}",
+                    numero(hardware.cpu_pct, 0, "%"),
+                    numero(hardware.cpu_temp, 0, " °C")
+                ),
+            ));
+        }
+        if mostra("gpu", m.gpu) {
+            let valor = if modelo == "compacto" {
+                format!(
+                    "{} · {}",
+                    numero(hardware.gpu_uso_pct, 0, "%"),
+                    numero(hardware.gpu_temp_c, 0, " °C")
+                )
+            } else {
+                format!(
+                    "{} · {} · {}",
+                    numero(hardware.gpu_uso_pct, 0, "%"),
+                    numero(hardware.gpu_temp_c, 0, " °C"),
+                    numero(hardware.gpu_watts, 0, " W")
+                )
+            };
+            linhas.push(("GPU".into(), valor));
+        }
+        if mostra("ram", m.ram) {
+            let detalhe = match (hardware.ram_usada, hardware.ram_total) {
+                (Some(usada), Some(total)) => format!(
+                    "{} / {}",
+                    lastro_rust::formatar_bytes(usada),
+                    lastro_rust::formatar_bytes(total)
+                ),
+                _ => numero(hardware.ram_pct, 0, "%"),
+            };
+            linhas.push(("RAM".into(), detalhe));
+        }
+        if mostra("vram", m.vram) {
+            let detalhe = match (hardware.vram_usada, hardware.vram_total) {
+                (Some(usada), Some(total)) => format!(
+                    "{} / {}",
+                    lastro_rust::formatar_bytes(usada),
+                    lastro_rust::formatar_bytes(total)
+                ),
+                _ => "sem leitura".into(),
+            };
+            linhas.push(("VRAM".into(), detalhe));
+        }
+        if mostra("clocks", m.clocks) {
+            linhas.push((
+                "Clocks".into(),
+                format!(
+                    "CPU {} · GPU {}",
+                    numero(hardware.cpu_clock_mhz, 0, " MHz"),
+                    hardware
+                        .gpu_clock_mhz
+                        .map(|c| format!("{c} MHz"))
+                        .unwrap_or_else(|| "sem leitura".into())
+                ),
+            ));
+        }
     }
-    if m.frametime {
-        linhas.push((
-            "Frametime".into(),
-            format!(
-                "{}  (1% {} · 0,1% {})",
-                numero(comp.overlay.frametime_ms, 2, " ms"),
-                numero(comp.overlay.low_1_fps, 0, " FPS"),
-                numero(comp.overlay.low_01_fps, 0, " FPS")
-            ),
-        ));
-    }
-    if m.cpu {
-        linhas.push((
-            "CPU".into(),
-            format!(
-                "{} · {}",
-                numero(hardware.cpu_pct, 0, "%"),
-                numero(hardware.cpu_temp, 0, " °C")
-            ),
-        ));
-    }
-    if m.gpu {
-        linhas.push((
-            "GPU".into(),
-            format!(
-                "{} · {} · {}",
-                numero(hardware.gpu_uso_pct, 0, "%"),
-                numero(hardware.gpu_temp_c, 0, " °C"),
-                numero(hardware.gpu_watts, 0, " W")
-            ),
-        ));
-    }
-    if m.ram {
-        let detalhe = match (hardware.ram_usada, hardware.ram_total) {
-            (Some(usada), Some(total)) => format!(
-                "{} / {}",
-                lastro_rust::formatar_bytes(usada),
-                lastro_rust::formatar_bytes(total)
-            ),
-            _ => numero(hardware.ram_pct, 0, "%"),
-        };
-        linhas.push(("RAM".into(), detalhe));
-    }
-    if m.vram {
-        let detalhe = match (hardware.vram_usada, hardware.vram_total) {
-            (Some(usada), Some(total)) => format!(
-                "{} / {}",
-                lastro_rust::formatar_bytes(usada),
-                lastro_rust::formatar_bytes(total)
-            ),
-            _ => "sem leitura".into(),
-        };
-        linhas.push(("VRAM".into(), detalhe));
-    }
-    if m.clocks {
-        linhas.push((
-            "Clocks".into(),
-            format!(
-                "CPU {} · GPU {}",
-                numero(hardware.cpu_clock_mhz, 0, " MHz"),
-                hardware
-                    .gpu_clock_mhz
-                    .map(|c| format!("{c} MHz"))
-                    .unwrap_or_else(|| "sem leitura".into())
-            ),
-        ));
-    }
-    let nota = if !hardware.sensores_ativos
+    // Nota de leitura faltando só nos blocos com espaço para ela;
+    // mínimo/barra ficam discretos (a página Overlay nomeia).
+    let nota = if modelo == "minimo" || modelo == "barra" {
+        None
+    } else if !hardware.sensores_ativos
         && (m.cpu && hardware.cpu_temp.is_none())
     {
         Some("temp/clock da CPU: ative os sensores completos".into())
@@ -412,14 +517,12 @@ fn montar_dados() -> Option<(DadosDesenho, ConfigOverlay)> {
     };
     Some((
         DadosDesenho {
-            titulo: jogo,
-            fps_texto: if m.fps {
-                Some(numero(comp.overlay.fps, 0, " FPS"))
-            } else {
-                None
-            },
+            modelo,
+            titulo: truncar(&jogo, if modelo == "compacto" { 26 } else { 34 }),
+            fps_texto,
             linhas,
-            grafico: if m.grafico {
+            segmentos,
+            grafico: if mostra("grafico", m.grafico) {
                 comp.overlay.grafico.clone()
             } else {
                 Vec::new()
@@ -432,21 +535,20 @@ fn montar_dados() -> Option<(DadosDesenho, ConfigOverlay)> {
 }
 
 fn dimensoes(dados: &DadosDesenho, escala: f64) -> (i32, i32) {
-    let largura = (320.0 * escala) as i32;
-    let mut altura = 14.0;
-    altura += 20.0; // título
-    if dados.fps_texto.is_some() {
-        altura += 34.0;
-    }
-    altura += dados.linhas.len() as f64 * 19.0;
-    if !dados.grafico.is_empty() {
-        altura += 52.0;
-    }
-    if dados.nota.is_some() || dados.capturando {
-        altura += 18.0;
-    }
-    altura += 10.0;
-    (largura, (altura * escala) as i32)
+    let caracteres_barra: usize = dados
+        .segmentos
+        .iter()
+        .map(|segmento| segmento.chars().count() + 3)
+        .sum();
+    dimensoes_modelo(
+        dados.modelo,
+        escala,
+        dados.linhas.len(),
+        dados.fps_texto.is_some(),
+        !dados.grafico.is_empty(),
+        dados.nota.is_some() || dados.capturando,
+        caracteres_barra,
+    )
 }
 
 fn fonte(tamanho: f64, escala: f64, negrito: bool) -> Handle {
@@ -474,6 +576,25 @@ fn texto(dc: Handle, x: i32, y: i32, conteudo: &str) {
     let largo: Vec<u16> = conteudo.encode_utf16().collect();
     unsafe {
         TextOutW(dc, x, y, largo.as_ptr(), largo.len() as i32);
+    }
+}
+
+fn largura_texto(dc: Handle, conteudo: &str) -> i32 {
+    let largo: Vec<u16> = conteudo.encode_utf16().collect();
+    let mut extensao = ExtensaoTexto::default();
+    let ok = unsafe {
+        GetTextExtentPoint32W(
+            dc,
+            largo.as_ptr(),
+            largo.len() as i32,
+            &mut extensao,
+        )
+    };
+    if ok != 0 {
+        extensao.largura
+    } else {
+        // Estimativa se a medição falhar; nunca zero.
+        (conteudo.chars().count() as i32 * 7).max(1)
     }
 }
 
@@ -534,33 +655,107 @@ fn desenhar(janela: Handle) {
 
         let margem = (12.0 * escala) as i32;
         let mut y = (8.0 * escala) as i32;
-        // Título (jogo) + indicador de captura.
         let fonte_titulo = fonte(14.0, escala, true);
         let fonte_antiga = SelectObject(dc, fonte_titulo);
-        SetTextColor(dc, cor(235, 240, 245));
-        texto(dc, margem, y, &dados.titulo);
-        if dados.capturando {
-            SetTextColor(dc, cor(255, 90, 90));
-            texto(dc, largura - (86.0 * escala) as i32, y, "● CAPTURA");
-        }
-        y += (20.0 * escala) as i32;
-        if let Some(fps) = &dados.fps_texto {
-            let fonte_fps = fonte(28.0, escala, true);
-            SelectObject(dc, fonte_fps);
-            SetTextColor(dc, cor(110, 231, 160));
-            texto(dc, margem, y, fps);
+        let fonte_linha = fonte(
+            if dados.modelo == "minimo" { 11.0 } else { 13.0 },
+            escala,
+            false,
+        );
+        if dados.modelo == "barra" {
+            // Faixa fina: uma linha só, FPS em verde, resto claro,
+            // captura em vermelho; segmentos medidos de verdade.
+            let fonte_barra = fonte(13.0, escala, true);
+            SelectObject(dc, fonte_barra);
+            let mut x = margem;
+            let y_barra = ((altura as f64 - 17.0 * escala) / 2.0) as i32;
+            for (i, segmento) in dados.segmentos.iter().enumerate() {
+                if i > 0 {
+                    SetTextColor(dc, cor(110, 125, 145));
+                    texto(dc, x, y_barra, " · ");
+                    x += largura_texto(dc, " · ");
+                }
+                let cor_segmento = if segmento.contains("CAPTURA") {
+                    cor(255, 90, 90)
+                } else if i == 0 && dados.fps_texto.is_some() {
+                    cor(110, 231, 160)
+                } else {
+                    cor(235, 240, 245)
+                };
+                SetTextColor(dc, cor_segmento);
+                texto(dc, x, y_barra, segmento);
+                x += largura_texto(dc, segmento);
+            }
             SelectObject(dc, fonte_titulo);
-            DeleteObject(fonte_fps);
-            y += (34.0 * escala) as i32;
-        }
-        let fonte_linha = fonte(13.0, escala, false);
-        SelectObject(dc, fonte_linha);
-        for (rotulo, valor) in &dados.linhas {
-            SetTextColor(dc, cor(150, 162, 178));
-            texto(dc, margem, y, rotulo);
-            SetTextColor(dc, cor(235, 240, 245));
-            texto(dc, margem + (72.0 * escala) as i32, y, valor);
-            y += (19.0 * escala) as i32;
+            DeleteObject(fonte_barra);
+            y = altura;
+        } else {
+            // Título (jogo) + indicador de captura; mínimo não
+            // mostra título, só FPS e API pequena.
+            if dados.modelo != "minimo" {
+                SetTextColor(dc, cor(235, 240, 245));
+                texto(dc, margem, y, &dados.titulo);
+                if dados.capturando {
+                    SetTextColor(dc, cor(255, 90, 90));
+                    texto(dc, largura - (86.0 * escala) as i32, y, "● CAPTURA");
+                }
+                y += (if dados.modelo == "compacto" {
+                    19.0
+                } else {
+                    20.0
+                } * escala) as i32;
+            }
+            if let Some(fps) = &dados.fps_texto {
+                let fonte_fps = fonte(
+                    if dados.modelo == "completo" {
+                        28.0
+                    } else {
+                        24.0
+                    },
+                    escala,
+                    true,
+                );
+                SelectObject(dc, fonte_fps);
+                SetTextColor(dc, cor(110, 231, 160));
+                texto(dc, margem, y, fps);
+                if dados.modelo == "minimo" && dados.capturando {
+                    let x = margem + largura_texto(dc, fps) + (8.0 * escala) as i32;
+                    SetTextColor(dc, cor(255, 90, 90));
+                    texto(dc, x, y, "●");
+                }
+                SelectObject(dc, fonte_titulo);
+                DeleteObject(fonte_fps);
+                y += (if dados.modelo == "completo" {
+                    34.0
+                } else {
+                    30.0
+                } * escala) as i32;
+            }
+            SelectObject(dc, fonte_linha);
+            let coluna = if dados.modelo == "compacto" {
+                62.0
+            } else {
+                72.0
+            };
+            let passo = if dados.modelo == "minimo" {
+                16.0
+            } else if dados.modelo == "compacto" {
+                18.0
+            } else {
+                19.0
+            };
+            for (rotulo, valor) in &dados.linhas {
+                if rotulo.is_empty() {
+                    SetTextColor(dc, cor(150, 162, 178));
+                    texto(dc, margem, y, valor);
+                } else {
+                    SetTextColor(dc, cor(150, 162, 178));
+                    texto(dc, margem, y, rotulo);
+                    SetTextColor(dc, cor(235, 240, 245));
+                    texto(dc, margem + (coluna * escala) as i32, y, valor);
+                }
+                y += (passo * escala) as i32;
+            }
         }
         if !dados.grafico.is_empty() {
             let gx = margem;
@@ -906,6 +1101,11 @@ fn atualizar(janela: Handle) {
                 }
             };
             let margem = (14.0 * escala) as i32;
+            // Modelo barra (ou qualquer um) nunca passa da área
+            // útil do monitor do jogo.
+            let largura = largura.min(
+                (trabalho.direita - trabalho.esquerda - margem * 2).max(120),
+            );
             let x = if config.canto.ends_with("direito") {
                 trabalho.direita - largura - margem
             } else {

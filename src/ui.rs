@@ -222,6 +222,22 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     background:#ecfeff;border:3px solid #0f766e;box-shadow:0 3px 10px rgba(0,0,0,.38)}
   .metricas{display:flex;flex-wrap:wrap;gap:9px 24px;margin:9px 0}
   .metricas label{display:flex;align-items:center;gap:8px;cursor:pointer;color:#d7e3f1}
+  .modelos-overlay{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+    gap:12px;margin:9px 0 4px;max-width:980px}
+  .modelo-overlay{text-align:left;background:rgba(13,25,44,.72);
+    border:1px solid var(--borda);border-radius:14px;padding:13px 14px;cursor:pointer;
+    color:var(--texto);transition:border-color .15s,box-shadow .15s}
+  .modelo-overlay:hover{border-color:rgba(45,212,191,.55)}
+  .modelo-overlay.ativo{border-color:var(--teal);
+    box-shadow:0 0 0 3px rgba(45,212,191,.16)}
+  .modelo-overlay .modelo-nome{font-weight:750;font-size:14.5px}
+  .modelo-overlay .modelo-desc{color:var(--fraco);font-size:12.5px;
+    line-height:1.5;margin-top:4px}
+  .modelo-previa{margin-top:10px;background:#0c0e12;border:1px solid #46505f;
+    border-radius:6px;padding:8px 10px;font-family:Consolas,monospace;
+    font-size:11px;line-height:1.55;color:#ebf0f5;white-space:pre;overflow:hidden}
+  .modelo-previa .fps{color:#6ee7a0;font-weight:700;font-size:15px}
+  .modelo-previa .rot{color:#96a2b2}
   .fan-cartao{margin-bottom:16px}
   .fan-linha{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px}
   .fan-linha input[type=range]{flex:1;min-width:190px;width:auto}
@@ -787,6 +803,50 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       “sem leitura”, nunca zero inventado.</p>
 
     <h2>Aparência e comportamento</h2>
+    <label class="campo">Modelo do overlay</label>
+    <div class="modelos-overlay" id="o-modelos">
+      <button type="button" class="modelo-overlay" data-modelo="completo"
+        aria-pressed="true">
+        <div class="modelo-nome">Completo</div>
+        <div class="modelo-desc">O de sempre: jogo, API, FPS grande,
+          frametime + lows, CPU/GPU/RAM/VRAM/clocks e gráfico.</div>
+        <div class="modelo-previa"><b>lichii.exe</b>
+<span class="fps">60 FPS</span>
+<span class="rot">Frametime</span> 16,67 ms
+<span class="rot">CPU</span> 6% · 46 °C
+<span class="rot">GPU</span> 18% · 43 °C</div>
+      </button>
+      <button type="button" class="modelo-overlay" data-modelo="compacto"
+        aria-pressed="false">
+        <div class="modelo-nome">Compacto</div>
+        <div class="modelo-desc">Bloco menor: FPS, frametime e
+          CPU/GPU uso+temp em linhas curtas, sem gráfico.</div>
+        <div class="modelo-previa"><b>lichii.exe</b>
+<span class="fps">60 FPS</span>
+<span class="rot">CPU</span> 6% · 46 °C
+<span class="rot">GPU</span> 18% · 43 °C</div>
+      </button>
+      <button type="button" class="modelo-overlay" data-modelo="minimo"
+        aria-pressed="false">
+        <div class="modelo-nome">Mínimo</div>
+        <div class="modelo-desc">Só o FPS, com a API gráfica pequena
+          embaixo. O mais discreto no canto.</div>
+        <div class="modelo-previa"><span class="fps">60 FPS</span>
+<span class="rot">Vulkan</span></div>
+      </button>
+      <button type="button" class="modelo-overlay" data-modelo="barra"
+        aria-pressed="false">
+        <div class="modelo-nome">Barra horizontal</div>
+        <div class="modelo-desc">Faixa fina em uma linha no canto
+          escolhido: FPS · frametime · CPU · GPU · RAM.</div>
+        <div class="modelo-previa"><span class="fps">60 FPS</span> · 16,67 ms ·
+CPU 6% 46°C · GPU 18%</div>
+      </button>
+    </div>
+    <p class="nota">Trocar de modelo aplica na hora, sem reiniciar o
+      overlay nem pedir UAC de novo. As métricas ligadas/desligadas
+      abaixo valem dentro de cada modelo no que ele mostra — gráfico,
+      VRAM e clocks só existem no Completo, por exemplo.</p>
     <label class="campo" for="o-canto">Canto da tela</label>
     <select id="o-canto">
       <option value="superior-esquerdo">Superior esquerdo</option>
@@ -2018,8 +2078,24 @@ function renderFans(SEN, CFG){
 }
 
 // ---- overlay ----
+let modeloOverlay="completo";
+function marcarModeloOverlay(){
+  document.querySelectorAll(".modelo-overlay").forEach(botao=>{
+    const ativo=botao.dataset.modelo===modeloOverlay;
+    botao.classList.toggle("ativo", ativo);
+    botao.setAttribute("aria-pressed", ativo?"true":"false");
+  });
+}
+document.querySelectorAll(".modelo-overlay").forEach(botao=>{
+  botao.addEventListener("click", ()=>{
+    modeloOverlay=botao.dataset.modelo;
+    marcarModeloOverlay();
+    salvarOverlay();
+  });
+});
 function configOverlayAtual(){
   return {
+    modelo:modeloOverlay,
     canto:$("o-canto").value, tamanho:$("o-tamanho").value,
     opacidade:Number($("o-opacidade").value)/100,
     metricas:{ fps:$("o-m-fps").checked, frametime:$("o-m-frametime").checked,
@@ -2086,6 +2162,9 @@ function renderOverlay(OV, CFG){
   }
   if(CFG && !overlayPreenchido){
     overlayPreenchido=true;
+    modeloOverlay=["completo","compacto","minimo","barra"]
+      .includes(CFG.modelo)?CFG.modelo:"completo";
+    marcarModeloOverlay();
     $("o-canto").value=CFG.canto; $("o-tamanho").value=CFG.tamanho;
     $("o-opacidade").value=Math.round(CFG.opacidade*100);
     $("o-opacidade-valor").textContent=$("o-opacidade").value+"%";
