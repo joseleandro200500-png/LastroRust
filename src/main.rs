@@ -828,6 +828,71 @@ impl App {
                     Err(erro) => self.aviso(erro, true),
                 }
             }
+            "cpu-amd-aplicar" => {
+                let mut nucleos = [999i32; core::tuning_cpu::CO_SLOTS];
+                if let Some(lista) = pedido["co_nucleos"].as_array() {
+                    for (i, v) in lista.iter().enumerate() {
+                        if i < nucleos.len() {
+                            nucleos[i] =
+                                v.as_i64().unwrap_or(999) as i32;
+                        }
+                    }
+                }
+                let pedido_amd = core::tuning_cpu::PedidoAmd {
+                    co_todos_modo: pedido["co_todos_modo"]
+                        .as_bool()
+                        .unwrap_or(true),
+                    co_todos: pedido["co_todos"]
+                        .as_i64()
+                        .unwrap_or(999) as i32,
+                    co_nucleos: nucleos,
+                    boost_delta_mhz: pedido["boost_delta_mhz"]
+                        .as_i64()
+                        .unwrap_or(999) as i32,
+                };
+                match core::tuning_cpu::validar_pedido_amd(pedido_amd) {
+                    Ok(pedido_amd) => {
+                        let resumo = if pedido_amd.co_todos_modo {
+                            format!(
+                                "Curve Optimizer {} em todos os núcleos",
+                                pedido_amd.co_todos
+                            )
+                        } else {
+                            format!(
+                                "Curve Optimizer por núcleo {:?}",
+                                pedido_amd.co_nucleos
+                            )
+                        };
+                        if !confirmar_nativo(
+                            &self.janela,
+                            "Lastro Rust — Tuning CPU AMD",
+                            &format!(
+                                "Aplicar {resumo} e boost override \
+                                 {:+} MHz?\n\nCurve Optimizer negativo \
+                                 demais pode travar ou reiniciar o PC \
+                                 (sem dano permanente: reiniciou, \
+                                 voltou). Comece com -10 ou -20 e \
+                                 desça aos poucos. Fechar o programa \
+                                 restaura os valores originais.",
+                                pedido_amd.boost_delta_mhz
+                            ),
+                        ) {
+                            core::log(
+                                "tuning cpu amd: cancelado na \
+                                 confirmação nativa",
+                            );
+                            return;
+                        }
+                        core::log(&format!(
+                            "clique: tuning cpu amd {resumo} boost {:+}",
+                            pedido_amd.boost_delta_mhz
+                        ));
+                        self.gerenciador_sensores
+                            .cpu_amd_aplicar(pedido_amd);
+                    }
+                    Err(erro) => self.aviso(erro, true),
+                }
+            }
             "fan-reaplicar-salvos" => {
                 let permitir = pedido["permitir_abaixo_do_piso"]
                     .as_bool()

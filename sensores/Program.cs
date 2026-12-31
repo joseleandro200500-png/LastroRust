@@ -927,6 +927,54 @@ namespace LastroSensores
                                         }
                                         break;
                                     }
+                                    case "cpu-amd-aplicar":
+                                    {
+                                        double coTodos, boost;
+                                        object listaBruta;
+                                        var nucleos = new int[8];
+                                        bool nucleosOk =
+                                            comando.TryGetValue(
+                                                "co_nucleos",
+                                                out listaBruta) &&
+                                            listaBruta is
+                                                System.Collections.Generic.List<object> &&
+                                            ((System.Collections.Generic.List<object>)listaBruta).Count == 8;
+                                        if (nucleosOk)
+                                        {
+                                            var lista =
+                                                (System.Collections.Generic.List<object>)listaBruta;
+                                            for (int i = 0; i < 8; i++)
+                                            {
+                                                if (lista[i] is double)
+                                                    nucleos[i] =
+                                                        (int)(double)lista[i];
+                                                else
+                                                    nucleosOk = false;
+                                            }
+                                        }
+                                        if (nucleosOk &&
+                                            CampoNumero(comando,
+                                                "co_todos",
+                                                out coTodos) &&
+                                            CampoNumero(comando,
+                                                "boost_delta_mhz",
+                                                out boost))
+                                        {
+                                            TuningCpu.AplicarAmd(
+                                                _pastaSessao,
+                                                CampoBool(comando,
+                                                    "co_todos_modo"),
+                                                (int)coTodos, nucleos,
+                                                (int)boost);
+                                        }
+                                        else
+                                        {
+                                            Log("tuning cpu amd: " +
+                                                "comando sem campos " +
+                                                "válidos recusado");
+                                        }
+                                        break;
+                                    }
                                     case "reiniciar_sensores":
                                         RestaurarTodosFans(
                                             "reinício dos sensores", 4000);

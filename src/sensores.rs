@@ -1073,6 +1073,7 @@ pub fn arquivo_sessao_permitido(nome: &str) -> bool {
     nome == crate::overlay::PRESENTMON_ARQUIVO
         || nome == PAWNIO_ARQUIVO
         || nome == crate::tuning_cpu::INTELMSR_ARQUIVO
+        || nome == crate::tuning_cpu::RYZENSMU_ARQUIVO
         || crate::sensores_hashes::ARQUIVOS_SENSORES
             .iter()
             .any(|(esperado, _, _)| *esperado == nome)
@@ -1364,6 +1365,10 @@ mod win {
     /// o da LibreHardwareMonitorLib é antigo e só leitura.
     pub const INTELMSR: &[u8] =
         include_bytes!("../terceiros/IntelMSR.bin");
+    /// Módulo oficial assinado RyzenSMU (PawnIO.Modules 0.2.12,
+    /// LGPL-2.1): mailbox RSMU para Tuning CPU AMD (0.9.14).
+    pub const RYZENSMU: &[u8] =
+        include_bytes!("../terceiros/RyzenSMU.bin");
 
     #[derive(Debug, Clone, Serialize)]
     pub struct EstadoCompartilhado {
@@ -1430,6 +1435,7 @@ mod win {
         FanAutoTodos,
         CpuLer,
         CpuAplicar(crate::tuning_cpu::PedidoCpu),
+        CpuAmdAplicar(crate::tuning_cpu::PedidoAmd),
         CpuReset,
         /// Encerra e confirma quando terminou: fechar a janela
         /// espera a restauração dos fans + "parar" saírem pelo
@@ -1506,6 +1512,12 @@ mod win {
         }
         pub fn cpu_aplicar(&self, pedido: crate::tuning_cpu::PedidoCpu) {
             let _ = self.tx.send(Comando::CpuAplicar(pedido));
+        }
+        pub fn cpu_amd_aplicar(
+            &self,
+            pedido: crate::tuning_cpu::PedidoAmd,
+        ) {
+            let _ = self.tx.send(Comando::CpuAmdAplicar(pedido));
         }
         pub fn cpu_reset(&self) {
             let _ = self.tx.send(Comando::CpuReset);
@@ -2206,6 +2218,14 @@ mod win {
                 crate::tuning_cpu::INTELMSR_SHA256,
             )?;
             pasta.arquivos.push(intelmsr);
+            let caminho = pasta.caminho.clone();
+            let ryzensmu = extrair_arquivo_travado(
+                &caminho,
+                crate::tuning_cpu::RYZENSMU_ARQUIVO,
+                RYZENSMU,
+                crate::tuning_cpu::RYZENSMU_SHA256,
+            )?;
+            pasta.arquivos.push(ryzensmu);
             conferir_whitelist(&mut pasta, false)?;
             pasta.conferir_todos()?;
             Ok(())
@@ -4593,6 +4613,31 @@ mod win {
                                  igpu {} mV, PL1 {:.1} W, PL2 {:.1} W",
                                 pedido.core_mv, pedido.cache_mv,
                                 pedido.igpu_mv, pedido.pl1_w, pedido.pl2_w
+                            ));
+                            enviar_cpu(&estado, &mut sessao, linha);
+                        }
+                        Err(erro) => {
+                            if let Ok(mut comp) = estado.lock() {
+                                let mut atual =
+                                    comp.cpu_tuning.take().unwrap_or_default();
+                                atual.mensagem = Some(erro);
+                                atual.mensagem_erro = true;
+                                comp.cpu_tuning = Some(atual);
+                            }
+                        }
+                    }
+                }
+                Some(Comando::CpuAmdAplicar(pedido)) => {
+                    match crate::tuning_cpu::montar_comando_cpu_amd_aplicar(pedido) {
+                        Ok(linha) => {
+                            crate::log(&format!(
+                                "tuning cpu amd: aplicando CO {} boost {:+} MHz",
+                                if pedido.co_todos_modo {
+                                    format!("todos {}", pedido.co_todos)
+                                } else {
+                                    format!("por núcleo {:?}", pedido.co_nucleos)
+                                },
+                                pedido.boost_delta_mhz
                             ));
                             enviar_cpu(&estado, &mut sessao, linha);
                         }

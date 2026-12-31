@@ -12,8 +12,15 @@
 // guardados antes da primeira escrita e restauração no
 // reset/parar/pipe fechado/pai morto. Speed Shift EPP (0x774),
 // BD PROCHOT (0x1FC) e desligar turbo (0x1A0) NÃO estão na
-// whitelist: ficam fora, declarados na página. AMD: nenhuma
-// escrita — ThrottleStop é Intel; Curve Optimizer/PBO é BIOS.
+// whitelist: ficam fora, declarados na página.
+//
+// AMD (0.9.14, estilo Ryzen Master): módulo oficial assinado
+// RyzenSMU dos mesmos PawnIO.Modules 0.2.12 (LGPL-2.1, hash
+// conferido), mailbox RSMU. IDs Raphael publicados: CO por
+// núcleo 0x06/todos 0x07/ler 0xD5, Fmax ler 0x6E/escrever
+// 0x70, scalar ler 0x6D (cru, escala não confirmada), limites
+// fundidos 0xD9/0xDB/0xDC/0xDE, valores PPT/TDC/EDC da PM
+// table 0x540004. Limites PPT/TDC/EDC e scalar: BIOS.
 
 using System;
 using System.Globalization;
@@ -21,6 +28,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using Microsoft.Win32;
 
 namespace LastroSensores
@@ -63,6 +71,18 @@ namespace LastroSensores
         private static bool _plAlterado;
         private static bool _aplicado;
         private static bool _travado;
+
+        // ---- AMD RyzenSMU ----
+        private const string MODULO_AMD_ARQUIVO = "RyzenSMU.bin";
+        private const string MODULO_AMD_SHA256 =
+            "301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450";
+        private static IntPtr _dispositivoAmd = IntPtr.Zero;
+        private static bool _moduloAmdCarregado;
+        private static string _erroAberturaAmd;
+        private static bool _temOriginaisAmd;
+        private static int?[] _origCo = new int?[8];
+        private static double? _origFmax;
+        private static bool _aplicadoAmd;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode,
             SetLastError = true)]
@@ -209,6 +229,12 @@ namespace LastroSensores
         private static bool Executar(string funcao, ulong[] parametros,
             ulong[] saida)
         {
+            return ExecutarEm(_dispositivo, funcao, parametros, saida);
+        }
+
+        private static bool ExecutarEm(IntPtr dispositivo,
+            string funcao, ulong[] parametros, ulong[] saida)
+        {
             // PIO_EXEC_INPUT: char Fn[32] + ULONG64 Params[]
             byte[] entrada = new byte[32 + parametros.Length * 8];
             byte[] nome = Encoding.ASCII.GetBytes(funcao);
@@ -220,7 +246,7 @@ namespace LastroSensores
             byte[] bufferSaida = saida != null
                 ? new byte[saida.Length * 8] : null;
             int retornados;
-            bool ok = DeviceIoControl(_dispositivo,
+            bool ok = DeviceIoControl(dispositivo,
                 CodigoIoctl(0x841), entrada, entrada.Length,
                 bufferSaida,
                 bufferSaida != null ? bufferSaida.Length : 0,
@@ -398,6 +424,10 @@ namespace LastroSensores
             Leitura leitura = null;
             if (fornecedor == "intel" && AbrirModulo(pastaSessao))
                 leitura = LerTudo();
+            LeituraAmd leituraAmd = null;
+            if (fornecedor == "amd" &&
+                AbrirModuloAmd(pastaSessao))
+                leituraAmd = LerTudoAmd();
             sb.Append(",\"msr_ok\":")
                 .Append(leitura != null && leitura.MsrOk
                     ? "true" : "false");
@@ -431,13 +461,60 @@ namespace LastroSensores
             sb.Append(",\"undervolt_travado\":")
                 .Append(_travado ? "true" : "false");
             sb.Append(",\"aplicado\":")
-                .Append(_aplicado ? "true" : "false");
+                .Append(_aplicado || _aplicadoAmd
+                    ? "true" : "false");
+            sb.Append(",\"smu_ok\":")
+                .Append(leituraAmd != null && leituraAmd.SmuOk
+                    ? "true" : "false");
+            sb.Append(",\"co_nucleos\":[");
+            for (int slot = 0; slot < 8; slot++)
+            {
+                if (slot > 0) sb.Append(",");
+                sb.Append(leituraAmd != null &&
+                    leituraAmd.Co[slot].HasValue
+                    ? leituraAmd.Co[slot].Value.ToString()
+                    : "null");
+            }
+            sb.Append("]");
+            sb.Append(",\"fmax_mhz\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.FmaxMhz : null));
+            sb.Append(",\"scalar_raw\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.ScalarRaw : null));
+            sb.Append(",\"ppt_w\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.PptW : null));
+            sb.Append(",\"tdc_a\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.TdcA : null));
+            sb.Append(",\"edc_a\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.EdcA : null));
+            sb.Append(",\"ppt_limite_w\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.PptLimiteW : null));
+            sb.Append(",\"tdc_limite_a\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.TdcLimiteA : null));
+            sb.Append(",\"edc_limite_a\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.EdcLimiteA : null));
+            sb.Append(",\"temp_limite_c\":")
+                .Append(Numero(leituraAmd != null
+                    ? leituraAmd.TempLimiteC : null));
             string texto = mensagem;
             bool textoErro = erro;
             if (texto == null && fornecedor == "intel" &&
                 _erroAbertura != null)
             {
                 texto = _erroAbertura;
+                textoErro = true;
+            }
+            if (texto == null && fornecedor == "amd" &&
+                _erroAberturaAmd != null)
+            {
+                texto = _erroAberturaAmd;
                 textoErro = true;
             }
             sb.Append(",\"mensagem\":").Append(JsonTexto(texto));
@@ -603,11 +680,377 @@ namespace LastroSensores
             }
         }
 
+        // ================= AMD (Ryzen Master) =================
+
+        private static bool AbrirModuloAmd(string pastaSessao)
+        {
+            if (_moduloAmdCarregado) return true;
+            if (_erroAberturaAmd != null) return false;
+            try
+            {
+                string caminho = Path.Combine(pastaSessao,
+                    MODULO_AMD_ARQUIVO);
+                byte[] modulo = File.ReadAllBytes(caminho);
+                using (SHA256 sha = SHA256.Create())
+                {
+                    string hash = BitConverter.ToString(
+                        sha.ComputeHash(modulo))
+                        .Replace("-", "").ToLowerInvariant();
+                    if (hash != MODULO_AMD_SHA256)
+                    {
+                        _erroAberturaAmd = "o módulo RyzenSMU da " +
+                            "sessão não confere no SHA-256; nada " +
+                            "foi carregado.";
+                        Log("tuning cpu amd: " + _erroAberturaAmd);
+                        return false;
+                    }
+                }
+                _dispositivoAmd = CreateFileW(
+                    @"\\.\GLOBALROOT\Device\PawnIO",
+                    0xC0000000, 0, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (_dispositivoAmd == IntPtr.Zero ||
+                    _dispositivoAmd == new IntPtr(-1))
+                {
+                    _erroAberturaAmd = "driver PawnIO não " +
+                        "respondeu (erro " +
+                        Marshal.GetLastWin32Error() + "); instale " +
+                        "o PawnIO oficial na página Sensores e " +
+                        "ative de novo.";
+                    Log("tuning cpu amd: " + _erroAberturaAmd);
+                    return false;
+                }
+                int retornados;
+                if (!DeviceIoControl(_dispositivoAmd,
+                        CodigoIoctl(0x821), modulo, modulo.Length,
+                        null, 0, out retornados, IntPtr.Zero))
+                {
+                    int erro = Marshal.GetLastWin32Error();
+                    CloseHandle(_dispositivoAmd);
+                    _dispositivoAmd = IntPtr.Zero;
+                    _erroAberturaAmd = "o PawnIO recusou o módulo " +
+                        "RyzenSMU (erro " + erro + ").";
+                    Log("tuning cpu amd: " + _erroAberturaAmd);
+                    return false;
+                }
+                _moduloAmdCarregado = true;
+                Log("tuning cpu amd: módulo RyzenSMU oficial " +
+                    "0.2.12 carregado no PawnIO (hash conferido)");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (!_moduloAmdCarregado &&
+                    _dispositivoAmd != IntPtr.Zero &&
+                    _dispositivoAmd != new IntPtr(-1))
+                {
+                    CloseHandle(_dispositivoAmd);
+                    _dispositivoAmd = IntPtr.Zero;
+                }
+                _erroAberturaAmd = "falha ao abrir o Tuning CPU " +
+                    "AMD: " + ex.Message;
+                Log("tuning cpu amd: " + _erroAberturaAmd);
+                return false;
+            }
+        }
+
+        // Mutex global Access_PCI: serializa o mailbox com
+        // outros programas (HWiNFO/Ryzen Master/LHM). Sem ele,
+        // não escreve — transação SMU concorrente corrompe.
+        private static bool ComMutexPci(Func<bool> acao)
+        {
+            Mutex mutex = null;
+            bool adquirido = false;
+            try
+            {
+                mutex = new Mutex(false, @"Global\Access_PCI");
+                try { adquirido = mutex.WaitOne(5000); }
+                catch (AbandonedMutexException) { adquirido = true; }
+                if (!adquirido)
+                {
+                    Log("tuning cpu amd: mutex Access_PCI ocupado " +
+                        "por outro programa; nada comandado");
+                    return false;
+                }
+                return acao();
+            }
+            catch (Exception ex)
+            {
+                Log("tuning cpu amd: mutex Access_PCI falhou: " +
+                    ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (adquirido && mutex != null)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
+                if (mutex != null) mutex.Dispose();
+            }
+        }
+
+        // Um comando RSMU: entrada [cmd, arg0..arg5], saída 6.
+        private static bool Smu(uint cmd, uint arg0, out uint[] resp)
+        {
+            uint[] r = new uint[6];
+            bool ok = ComMutexPci(() =>
+            {
+                var saida = new ulong[6];
+                bool sucesso = ExecutarEm(_dispositivoAmd,
+                    "ioctl_send_smu_command",
+                    new ulong[] { cmd, arg0, 0, 0, 0, 0, 0 },
+                    saida);
+                if (sucesso)
+                    for (int i = 0; i < 6; i++)
+                        r[i] = (uint)(saida[i] & 0xFFFFFFFF);
+                return sucesso;
+            });
+            resp = r;
+            return ok;
+        }
+
+        private sealed class LeituraAmd
+        {
+            public bool SmuOk;
+            public int?[] Co = new int?[8];
+            public double? FmaxMhz, ScalarRaw;
+            public double? PptW, TdcA, EdcA;
+            public double? PptLimiteW, TdcLimiteA, EdcLimiteA;
+            public double? TempLimiteC;
+        }
+
+        private static uint ArgCoNucleo(int slot, int margem)
+        {
+            return ((uint)(slot & 0xFF) << 20) |
+                   ((uint)margem & 0xFFFF);
+        }
+
+        private static int DecodificarCo(uint arg)
+        {
+            return (short)(arg & 0xFFFF);
+        }
+
+        // Limite fundido: unidades variam (W/mW, A/mA, °C/m°C);
+        // normaliza pela magnitude e só aceita faixa plausível.
+        private static double? NormalizarLimite(uint bruto,
+            double min, double max)
+        {
+            double v = bruto;
+            if (v > max * 10) v /= 1000.0;
+            if (v >= min && v <= max) return v;
+            return null;
+        }
+
+        private static void LerPmTable(LeituraAmd leitura)
+        {
+            ComMutexPci(() =>
+            {
+                var resolvida = new ulong[2];
+                if (!ExecutarEm(_dispositivoAmd,
+                        "ioctl_resolve_pm_table",
+                        new ulong[0], resolvida))
+                    return false;
+                uint versao = (uint)(resolvida[0] & 0xFFFFFFFF);
+                if (versao != 0x540004)
+                {
+                    Log("tuning cpu amd: PM table versão 0x" +
+                        versao.ToString("X") + " sem mapa " +
+                        "conhecido; PPT/TDC/EDC sem leitura");
+                    return false;
+                }
+                ExecutarEm(_dispositivoAmd,
+                    "ioctl_update_pm_table", new ulong[0], null);
+                var tabela = new ulong[64];
+                if (!ExecutarEm(_dispositivoAmd,
+                        "ioctl_read_pm_table",
+                        new ulong[] { 64 }, tabela))
+                    return false;
+                Func<int, double?> flutuante = indice =>
+                {
+                    ulong q = tabela[indice / 2];
+                    uint bits = indice % 2 == 0
+                        ? (uint)(q & 0xFFFFFFFF)
+                        : (uint)(q >> 32);
+                    float v = BitConverter.ToSingle(
+                        BitConverter.GetBytes(bits), 0);
+                    if (float.IsNaN(v) || float.IsInfinity(v) ||
+                        v < 0 || v > 1000)
+                        return null;
+                    return (double)v;
+                };
+                leitura.PptW = flutuante(3);
+                leitura.TdcA = flutuante(48);
+                leitura.EdcA = flutuante(49);
+                return true;
+            });
+        }
+
+        private static LeituraAmd LerTudoAmd()
+        {
+            var leitura = new LeituraAmd();
+            uint[] resp;
+            for (int slot = 0; slot < 8; slot++)
+            {
+                if (Smu(0xD5, ArgCoNucleo(slot, 0), out resp))
+                {
+                    int co = DecodificarCo(resp[0]);
+                    if (co >= -60 && co <= 60)
+                        leitura.Co[slot] = co;
+                }
+            }
+            if (Smu(0x6E, 0, out resp) &&
+                resp[0] >= 500 && resp[0] <= 9000)
+                leitura.FmaxMhz = resp[0];
+            if (Smu(0x6D, 0, out resp))
+                leitura.ScalarRaw = resp[0];
+            if (Smu(0xD9, 0, out resp))
+                leitura.PptLimiteW =
+                    NormalizarLimite(resp[0], 1, 1000);
+            if (Smu(0xDB, 0, out resp))
+                leitura.TdcLimiteA =
+                    NormalizarLimite(resp[0], 1, 1000);
+            if (Smu(0xDC, 0, out resp))
+                leitura.EdcLimiteA =
+                    NormalizarLimite(resp[0], 1, 1000);
+            if (Smu(0xDE, 0, out resp))
+                leitura.TempLimiteC =
+                    NormalizarLimite(resp[0], 30, 130);
+            LerPmTable(leitura);
+            leitura.SmuOk = leitura.FmaxMhz.HasValue ||
+                leitura.Co[0].HasValue;
+            return leitura;
+        }
+
+        public static void AplicarAmd(string pastaSessao,
+            bool todosModo, int coTodos, int[] coNucleos,
+            int boostDeltaMhz)
+        {
+            lock (Cadeado)
+            {
+                string fornecedor;
+                NomeCpu(out fornecedor);
+                if (fornecedor != "amd")
+                {
+                    EnviarEstado(pastaSessao,
+                        "Ryzen Master é AMD — neste PC nada foi " +
+                        "escrito.", true);
+                    return;
+                }
+                // Limites de novo aqui, no componente elevado.
+                bool valido = coTodos >= -30 && coTodos <= 0 &&
+                    boostDeltaMhz >= -200 && boostDeltaMhz <= 200 &&
+                    coNucleos != null && coNucleos.Length == 8;
+                if (valido)
+                    foreach (int v in coNucleos)
+                        if (v < -30 || v > 0) valido = false;
+                if (!valido)
+                {
+                    EnviarEstado(pastaSessao,
+                        "Curve Optimizer/boost fora da faixa " +
+                        "segura (CO -30..0, boost -200..+200 " +
+                        "MHz); nada aplicado.", true);
+                    return;
+                }
+                if (!AbrirModuloAmd(pastaSessao))
+                {
+                    EnviarEstado(pastaSessao, _erroAberturaAmd,
+                        true);
+                    return;
+                }
+                LeituraAmd antes = LerTudoAmd();
+                if (!antes.SmuOk)
+                {
+                    EnviarEstado(pastaSessao,
+                        "a SMU não respondeu neste processador; " +
+                        "nada foi escrito.", true);
+                    return;
+                }
+                if (!_temOriginaisAmd)
+                {
+                    _origCo = (int?[])antes.Co.Clone();
+                    _origFmax = antes.FmaxMhz;
+                    _temOriginaisAmd = true;
+                    Log("tuning cpu amd: originais guardados " +
+                        "fmax=" + Numero(_origFmax) + " MHz");
+                }
+                bool algumaEscrita = false;
+                uint[] resp;
+                if (todosModo)
+                {
+                    algumaEscrita |= Smu(0x07,
+                        (uint)coTodos & 0xFFFF, out resp);
+                }
+                else
+                {
+                    for (int slot = 0; slot < 8; slot++)
+                        algumaEscrita |= Smu(0x06,
+                            ArgCoNucleo(slot, coNucleos[slot]),
+                            out resp);
+                }
+                if (boostDeltaMhz != 0 && _origFmax.HasValue)
+                {
+                    uint alvo = (uint)Math.Max(500,
+                        Math.Min(9000,
+                            _origFmax.Value + boostDeltaMhz));
+                    algumaEscrita |= Smu(0x70, alvo, out resp);
+                }
+                _aplicadoAmd = _aplicadoAmd || algumaEscrita;
+                LeituraAmd depois = LerTudoAmd();
+                var sb = new StringBuilder();
+                sb.Append("Pedido × aceito — CO ");
+                if (todosModo)
+                    sb.Append(coTodos).Append(" todos → ");
+                else
+                    sb.Append("por núcleo → ");
+                for (int slot = 0; slot < 8; slot++)
+                {
+                    if (slot > 0) sb.Append("/");
+                    sb.Append(depois.Co[slot].HasValue
+                        ? depois.Co[slot].Value.ToString()
+                        : "?");
+                }
+                sb.Append(" · Fmax ").Append(Numero(antes.FmaxMhz))
+                  .Append(" → ").Append(Numero(depois.FmaxMhz))
+                  .Append(" MHz (boost ")
+                  .Append(boostDeltaMhz >= 0 ? "+" : "")
+                  .Append(boostDeltaMhz).Append(").");
+                if (!algumaEscrita)
+                    sb.Append(" ⚠ Nenhuma escrita foi aceita " +
+                        "pela SMU.");
+                Log("tuning cpu amd aplicado: " + sb);
+                EnviarEstado(pastaSessao, sb.ToString(),
+                    !algumaEscrita);
+            }
+        }
+
+        private static void RestaurarAmd(string motivo)
+        {
+            if (!_aplicadoAmd || !_temOriginaisAmd ||
+                !_moduloAmdCarregado)
+                return;
+            bool ok = true;
+            uint[] resp;
+            for (int slot = 0; slot < 8; slot++)
+            {
+                if (_origCo[slot].HasValue)
+                    ok = Smu(0x06,
+                        ArgCoNucleo(slot, _origCo[slot].Value),
+                        out resp) && ok;
+            }
+            if (_origFmax.HasValue)
+                ok = Smu(0x70, (uint)_origFmax.Value,
+                    out resp) && ok;
+            Log("tuning cpu amd restaurado aos originais (" +
+                motivo + "): " + (ok ? "ok" : "FALHOU"));
+            if (ok) _aplicadoAmd = false;
+        }
+
         // Restaura originais (reset/fechar/pipe/pai). Idempotente.
         public static void Restaurar(string motivo)
         {
             lock (Cadeado)
             {
+                RestaurarAmd(motivo);
                 if (!_aplicado || !_temOriginais ||
                     !_moduloCarregado)
                     return;

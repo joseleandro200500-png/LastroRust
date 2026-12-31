@@ -12,8 +12,18 @@
 //!
 //! Fora da whitelist, portanto fora daqui (declarado na página,
 //! nunca fingido): Speed Shift EPP (0x774), BD PROCHOT (0x1FC)
-//! e desligar turbo (0x1A0). AMD não tem ThrottleStop:
-//! Curve Optimizer/PBO é na BIOS, sem escrita inventada.
+//! e desligar turbo (0x1A0).
+//!
+//! AMD (0.9.14, estilo Ryzen Master): módulo oficial assinado
+//! `RyzenSMU` dos mesmos PawnIO.Modules 0.2.12, mailbox RSMU.
+//! IDs Raphael publicados pela comunidade (ZenStates-Core):
+//! Curve Optimizer por núcleo 0x06 / todos 0x07 / ler 0xD5,
+//! boost Fmax ler 0x6E / escrever 0x70, scalar ler 0x6D
+//! (escala não confirmada — só leitura crua declarada),
+//! limites fundidos PPT/TDC/EDC/temp 0xD9/0xDB/0xDC/0xDE e
+//! valores PPT/TDC/EDC da PM table versão 0x540004. Limites
+//! PPT/TDC/EDC e PBO scalar ficam na BIOS (sem leitura do
+//! atual/escala), declarados — nunca fingidos.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +32,90 @@ pub const INTELMSR_ARQUIVO: &str = "IntelMSR.bin";
 pub const INTELMSR_SHA256: &str =
     "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12";
 pub const INTELMSR_VERSAO: &str = "0.2.12";
+
+/// Módulo oficial assinado RyzenSMU (PawnIO.Modules 0.2.12).
+pub const RYZENSMU_ARQUIVO: &str = "RyzenSMU.bin";
+pub const RYZENSMU_SHA256: &str =
+    "301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450";
+
+/// Curve Optimizer conservador: só negativo ou zero.
+pub const CO_MIN: i32 = -30;
+pub const CO_MAX: i32 = 0;
+pub const CO_SLOTS: usize = 8;
+/// Boost override sobre o Fmax original (MHz).
+pub const BOOST_DELTA_MIN_MHZ: i32 = -200;
+pub const BOOST_DELTA_MAX_MHZ: i32 = 200;
+
+/// Argumento SMU do CO por núcleo: slot nos bits [27:20]
+/// (CCD<<8 | núcleo local, deslocado 20) e margem com sinal
+/// nos 16 bits baixos — formato publicado do RSMU Raphael.
+pub fn arg_co_nucleo(slot: usize, margem: i32) -> u32 {
+    (((slot as u32) & 0xFF) << 20) | ((margem as u32) & 0xFFFF)
+}
+
+/// Argumento do CO todos os núcleos: só a margem.
+pub fn arg_co_todos(margem: i32) -> u32 {
+    (margem as u32) & 0xFFFF
+}
+
+/// Margem lida de volta (16 bits baixos com sinal).
+pub fn decodificar_co(arg: u32) -> i32 {
+    (arg & 0xFFFF) as u16 as i16 as i32
+}
+
+/// Pedido AMD validado da página.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PedidoAmd {
+    /// true = um valor para todos; false = por núcleo.
+    pub co_todos_modo: bool,
+    pub co_todos: i32,
+    pub co_nucleos: [i32; CO_SLOTS],
+    pub boost_delta_mhz: i32,
+}
+
+pub fn validar_pedido_amd(p: PedidoAmd) -> Result<PedidoAmd, String> {
+    let faixa = |nome: &str, v: i32| -> Result<(), String> {
+        if (CO_MIN..=CO_MAX).contains(&v) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Curve Optimizer {nome} fora da faixa segura \
+                 ({CO_MIN}..{CO_MAX}): {v} — nada aplicado."
+            ))
+        }
+    };
+    faixa("todos", p.co_todos)?;
+    for (i, v) in p.co_nucleos.iter().enumerate() {
+        faixa(&format!("núcleo {i}"), *v)?;
+    }
+    if !(BOOST_DELTA_MIN_MHZ..=BOOST_DELTA_MAX_MHZ)
+        .contains(&p.boost_delta_mhz)
+    {
+        return Err(format!(
+            "boost override fora da faixa segura \
+             ({BOOST_DELTA_MIN_MHZ}..{BOOST_DELTA_MAX_MHZ} MHz): \
+             {} — nada aplicado.",
+            p.boost_delta_mhz
+        ));
+    }
+    Ok(p)
+}
+
+pub fn montar_comando_cpu_amd_aplicar(
+    p: PedidoAmd,
+) -> Result<String, String> {
+    let p = validar_pedido_amd(p)?;
+    Ok(format!(
+        "{}\n",
+        serde_json::json!({
+            "cmd": "cpu-amd-aplicar",
+            "co_todos_modo": p.co_todos_modo,
+            "co_todos": p.co_todos,
+            "co_nucleos": p.co_nucleos,
+            "boost_delta_mhz": p.boost_delta_mhz,
+        })
+    ))
+}
 
 /// Limites conservadores do undervolt (mV). Só negativo ou zero:
 /// overvolt pela interface não existe aqui.
@@ -182,6 +276,22 @@ pub struct EstadoCpu {
     pub undervolt_travado: bool,
     /// Nós aplicamos algo nesta sessão (restaura ao fechar).
     pub aplicado: bool,
+    /// AMD: mailbox RSMU respondeu (módulo RyzenSMU carregou).
+    pub smu_ok: bool,
+    /// Curve Optimizer lido por slot (null = sem leitura).
+    pub co_nucleos: Vec<Option<i32>>,
+    pub fmax_mhz: Option<f64>,
+    /// PBO scalar cru (escala não confirmada — declarado).
+    pub scalar_raw: Option<f64>,
+    /// Valores atuais da PM table (só versão conhecida).
+    pub ppt_w: Option<f64>,
+    pub tdc_a: Option<f64>,
+    pub edc_a: Option<f64>,
+    /// Limites fundidos lidos da SMU.
+    pub ppt_limite_w: Option<f64>,
+    pub tdc_limite_a: Option<f64>,
+    pub edc_limite_a: Option<f64>,
+    pub temp_limite_c: Option<f64>,
     pub mensagem: Option<String>,
     pub mensagem_erro: bool,
 }
@@ -215,6 +325,19 @@ pub fn mensagem_cpu(texto: &str) -> Option<EstadoCpu> {
     estado.pl_max_w = faixa(estado.pl_max_w, 1.0, 500.0);
     estado.tjmax_c = faixa(estado.tjmax_c, 50.0, 120.0);
     estado.turbo_max_mhz = faixa(estado.turbo_max_mhz, 500.0, 9000.0);
+    estado.co_nucleos.truncate(CO_SLOTS);
+    for v in estado.co_nucleos.iter_mut() {
+        *v = v.filter(|x| (-60..=60).contains(x));
+    }
+    estado.fmax_mhz = faixa(estado.fmax_mhz, 500.0, 9000.0);
+    estado.scalar_raw = faixa(estado.scalar_raw, 0.0, 1e9);
+    estado.ppt_w = faixa(estado.ppt_w, 0.0, 1000.0);
+    estado.tdc_a = faixa(estado.tdc_a, 0.0, 1000.0);
+    estado.edc_a = faixa(estado.edc_a, 0.0, 1000.0);
+    estado.ppt_limite_w = faixa(estado.ppt_limite_w, 1.0, 1000.0);
+    estado.tdc_limite_a = faixa(estado.tdc_limite_a, 1.0, 1000.0);
+    estado.edc_limite_a = faixa(estado.edc_limite_a, 1.0, 1000.0);
+    estado.temp_limite_c = faixa(estado.temp_limite_c, 30.0, 130.0);
     if let Some(m) = &estado.mensagem {
         estado.mensagem = Some(m.chars().take(600).collect());
     }
@@ -336,5 +459,46 @@ mod testes {
         assert!(mensagem_cpu(r#"{"tipo":"fan"}"#).is_none());
         let erro = mensagem_cpu(r#"{"tipo":"cpu","erro":"sem PawnIO"}"#).unwrap();
         assert!(erro.mensagem_erro);
+    }
+
+    #[test]
+    fn co_codifica_e_decodifica() {
+        assert_eq!(arg_co_todos(-20), 0xFFEC);
+        assert_eq!(arg_co_nucleo(0, -20), 0xFFEC);
+        assert_eq!(arg_co_nucleo(7, -30), (7 << 20) | 0xFFE2);
+        assert_eq!(decodificar_co(0xFFEC), -20);
+        assert_eq!(decodificar_co(arg_co_nucleo(3, 0)), 0);
+    }
+
+    #[test]
+    fn pedido_amd_valida() {
+        let ok = PedidoAmd {
+            co_todos_modo: true,
+            co_todos: -20,
+            co_nucleos: [-10; CO_SLOTS],
+            boost_delta_mhz: 200,
+        };
+        assert!(validar_pedido_amd(ok).is_ok());
+        assert!(montar_comando_cpu_amd_aplicar(ok)
+            .unwrap()
+            .contains("cpu-amd-aplicar"));
+        for ruim in [
+            PedidoAmd { co_todos: -31, ..ok },
+            PedidoAmd { co_todos: 1, ..ok },
+            PedidoAmd {
+                co_nucleos: [0, 0, 0, 0, 0, 0, 0, -40],
+                ..ok
+            },
+            PedidoAmd { boost_delta_mhz: 201, ..ok },
+            PedidoAmd { boost_delta_mhz: -201, ..ok },
+        ] {
+            assert!(validar_pedido_amd(ruim).is_err());
+        }
+        let e = mensagem_cpu(
+            r#"{"tipo":"cpu","estado":{"fornecedor":"amd","smu_ok":true,"co_nucleos":[-20,-20,null,-99],"fmax_mhz":5150,"ppt_w":88.0,"temp_limite_c":95}}"#,
+        )
+        .unwrap();
+        assert_eq!(e.co_nucleos, vec![Some(-20), Some(-20), None, None]);
+        assert_eq!(e.fmax_mhz, Some(5150.0));
     }
 }

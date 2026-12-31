@@ -72,6 +72,14 @@ PawnIO.Modules (LGPL-2.1), embutido sem modificação em
 É ele que a página Tuning CPU carrega no driver para ler MSRs
 Intel e escrever só a whitelist do módulo (OC mailbox 0x150 e
 package power limit 0x610); hash conferido antes de carregar.
+
+Módulo `RyzenSMU.bin` da mesma release oficial **0.2.12** dos
+PawnIO.Modules (LGPL-2.1), embutido sem modificação em
+`terceiros/RyzenSMU.bin`, 50.764 bytes, SHA-256
+`301d9ca397108e09f31bfbd5ac4c9bb4f352a5de68532c32db3ba7ddcde93450`.
+É ele que a página Tuning CPU carrega no driver em AMD para
+falar com a mailbox RSMU (Curve Optimizer, boost Fmax, PM
+table); hash conferido antes de carregar.
 Texto da licença em `licencas/PawnIO-Modulos-COPYING.txt` e
 `licencas/LGPL-2.1.txt`; fonte no repositório acima.
 

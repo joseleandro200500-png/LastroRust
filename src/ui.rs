@@ -776,10 +776,11 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   <!-- TUNING CPU -->
   <section class="pagina" id="pg-tuning-cpu">
     <h1>Tuning CPU</h1>
-    <p class="descricao">Funções estilo ThrottleStop, recriadas do nosso jeito:
-      undervolt FIVR (Core/Cache/iGPU) e limites de potência PL1/PL2 em
-      processador <b>Intel</b>, pelo módulo oficial assinado do PawnIO —
-      só no teu clique, com leitura de volta e restauração ao fechar.</p>
+    <p class="descricao">Funções estilo ThrottleStop (Intel) e Ryzen Master
+      (AMD), recriadas do nosso jeito: undervolt FIVR e PL1/PL2 em
+      <b>Intel</b>; Curve Optimizer e boost override em <b>AMD</b> —
+      pelos módulos oficiais assinados do PawnIO, só no teu clique, com
+      leitura de volta e restauração ao fechar.</p>
     <div class="cartao">
       <div class="rotulo">Processador</div>
       <div class="valor" style="font-size:20px" id="tc-nome">lendo…</div>
@@ -818,6 +819,28 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         se a BIOS travou o undervolt (proteção Plundervolt), a leitura de
         volta mostra e nada é fingido.</div>
     </div>
+    <div class="cartao" id="tc-amd" style="margin-top:14px;display:none">
+      <div class="rotulo">Curve Optimizer (AMD)</div>
+      <label class="campo"><input type="checkbox" id="tc-co-todos-modo" checked>
+        Um valor para todos os núcleos</label>
+      <div class="fan-linha"><span style="min-width:110px">Todos</span>
+        <input type="range" id="tc-co-todos" min="-30" max="0" step="1" value="0">
+        <b id="tc-co-todos-valor">0</b></div>
+      <div id="tc-co-nucleos"></div>
+      <div class="rotulo" style="margin-top:18px">Boost override</div>
+      <div class="fan-linha"><span style="min-width:110px">Fmax ±</span>
+        <input type="range" id="tc-boost" min="-200" max="200" step="25" value="0">
+        <b id="tc-boost-valor">0 MHz</b></div>
+      <div class="linha-botoes">
+        <button class="acao" id="tc-amd-aplicar">Aplicar</button>
+        <button class="acao secundario" id="tc-amd-reset">Reset — valores originais</button>
+      </div>
+      <div class="fan-aviso" style="display:block">⚠ Curve Optimizer negativo
+        demais pode travar ou reiniciar o PC — sem dano permanente: reiniciou,
+        voltou ao padrão da BIOS. Comece com <b>-10 ou -20</b> em todos, use o
+        PC, e desça aos poucos. Slots de núcleo desligado de fábrica podem
+        ler 0 e ignorar escrita.</div>
+    </div>
     <p class="nota"><b>Proteções:</b> só offset negativo até -150 mV, PL1/PL2
       presos a faixas conservadoras e ao máximo que a própria CPU declara;
       confirmação antes de aplicar; <b>fechar o programa, desativar os
@@ -827,9 +850,10 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       reiniciar o PC.</p>
     <p class="nota"><b>Limites honestos:</b> Speed Shift EPP, BD PROCHOT e
       desligar o turbo não estão na lista permitida do módulo oficial do
-      PawnIO, então ficam fora em vez de fingidos. Em <b>AMD</b> não existe
-      ThrottleStop: o equivalente é Curve Optimizer/PBO na BIOS da
-      placa-mãe — esta página diz isso e não escreve nada.</p>
+      PawnIO, então ficam fora em vez de fingidos. Em <b>AMD</b>, limites
+      PPT/TDC/EDC e PBO scalar ficam na BIOS (sem leitura confiável do
+      valor atual/escala para restaurar) — a página lê PPT/TDC/EDC atuais
+      e limites fundidos, e escreve só Curve Optimizer e boost.</p>
   </section>
 
   <section class="pagina" id="pg-overlay">
@@ -1181,7 +1205,7 @@ CPU 6% 46°C · GPU 18%</div>
       <li><b>PawnIO 2.2.0</b> (GPL-2.0; módulos LGPL-2.1) — driver oficial assinado,
         embutido sem modificação, instalado só no teu clique com hash e assinatura
         conferidos. O módulo oficial <b>IntelMSR 0.2.12</b> (LGPL-2.1, assinado,
-        hash conferido) é o que a página Tuning CPU carrega nele.
+        hash conferido) e o <b>RyzenSMU 0.2.12</b> (idem) são o que a página Tuning CPU carrega nele, em Intel e AMD.
         <a href="#" id="sobre-pawnio">Site oficial</a>.</li>
       <li><b>PresentMon 2.6.1</b> (MIT) — ferramenta oficial da Intel que mede
         quadros via ETW, binário de console sem modificação, embutido com
@@ -2051,6 +2075,34 @@ tcSlider("tc-pl2","tc-pl2-valor","W");
 $("tc-ativar").addEventListener("click",()=>enviar({cmd:"ativar-sensores"}));
 $("tc-ler").addEventListener("click",()=>enviar({cmd:"cpu-ler"}));
 $("tc-reset").addEventListener("click",()=>enviar({cmd:"cpu-reset"}));
+tcSlider("tc-co-todos","tc-co-todos-valor","");
+tcSlider("tc-boost","tc-boost-valor","MHz");
+(function(){
+  let html="";
+  for(let i=0;i<8;i++){
+    html+='<div class="fan-linha"><span style="min-width:110px">Núcleo '+i+'</span>'+
+      '<input type="range" id="tc-co-'+i+'" min="-30" max="0" step="1" value="0">'+
+      '<b id="tc-co-'+i+'-valor">0</b></div>';
+  }
+  $("tc-co-nucleos").innerHTML=html;
+  for(let i=0;i<8;i++) tcSlider("tc-co-"+i,"tc-co-"+i+"-valor","");
+  const alternar=()=>{
+    const todos=$("tc-co-todos-modo").checked;
+    $("tc-co-todos").disabled=!todos;
+    for(let i=0;i<8;i++) $("tc-co-"+i).disabled=todos;
+  };
+  $("tc-co-todos-modo").addEventListener("change",alternar); alternar();
+})();
+$("tc-amd-aplicar").addEventListener("click",()=>{
+  const nucleos=[];
+  for(let i=0;i<8;i++) nucleos.push(parseInt($("tc-co-"+i).value,10));
+  enviar({cmd:"cpu-amd-aplicar",
+    co_todos_modo:$("tc-co-todos-modo").checked,
+    co_todos:parseInt($("tc-co-todos").value,10),
+    co_nucleos:nucleos,
+    boost_delta_mhz:parseInt($("tc-boost").value,10)});
+});
+$("tc-amd-reset").addEventListener("click",()=>enviar({cmd:"cpu-reset"}));
 $("tc-aplicar").addEventListener("click",()=>enviar({cmd:"cpu-aplicar",
   core_mv:parseInt($("tc-core").value,10),
   cache_mv:parseInt($("tc-cache").value,10),
@@ -2067,10 +2119,13 @@ function renderTuningCpu(SEN, L){
   const amd = (tc&&tc.fornecedor==="amd") || nome.includes("amd") || nome.includes("ryzen");
   const intel = (tc&&tc.fornecedor==="intel") || nome.includes("intel");
   let texto="";
-  if(amd){
-    texto="Processador AMD: ThrottleStop não se aplica aqui. O equivalente é "+
-      "Curve Optimizer / PBO na BIOS da placa-mãe — esta página não escreve "+
-      "nada neste PC.";
+  if(amd && !ativo){
+    texto="Ative os sensores completos (um UAC só, mesmo componente) para ler "+
+      "Curve Optimizer/boost da SMU e aplicar no clique.";
+  } else if(amd && !tc){
+    texto="Sensores ativos. Clique em Reler da CPU.";
+  } else if(amd && tc && tc.mensagem){
+    texto=(tc.mensagem_erro?"⚠ ":"")+tc.mensagem;
   } else if(!ativo){
     texto="Ative os sensores completos (um UAC só, mesmo componente) para ler "+
       "undervolt e PL1/PL2 da CPU e aplicar no clique.";
@@ -2101,8 +2156,32 @@ function renderTuningCpu(SEN, L){
       por("tc-pl2",tc.pl2_w,1);
     }
   }
+  if(tc && tc.smu_ok){
+    const partes=[];
+    if(tc.co_nucleos) partes.push("CO "+tc.co_nucleos.map(v=>v===null||v===undefined?"?":v).join("/"));
+    if(tc.fmax_mhz) partes.push("Fmax "+num(tc.fmax_mhz,0)+" MHz");
+    if(tc.ppt_w!==null&&tc.ppt_w!==undefined) partes.push("PPT "+num(tc.ppt_w,1)+" W"+(tc.ppt_limite_w?" / limite "+num(tc.ppt_limite_w,0)+" W":""));
+    if(tc.tdc_a!==null&&tc.tdc_a!==undefined) partes.push("TDC "+num(tc.tdc_a,1)+" A"+(tc.tdc_limite_a?" / limite "+num(tc.tdc_limite_a,0)+" A":""));
+    if(tc.edc_a!==null&&tc.edc_a!==undefined) partes.push("EDC "+num(tc.edc_a,1)+" A"+(tc.edc_limite_a?" / limite "+num(tc.edc_limite_a,0)+" A":""));
+    if(tc.temp_limite_c) partes.push("limite térmico "+num(tc.temp_limite_c,0)+" °C");
+    if(tc.scalar_raw!==null&&tc.scalar_raw!==undefined) partes.push("scalar cru "+num(tc.scalar_raw,0)+" (escala não confirmada)");
+    if(tc.aplicado) partes.push("aplicado nesta sessão (restaura ao fechar)");
+    if(partes.length) texto=(texto?texto+"\n":"")+"Lido da SMU: "+partes.join(" · ");
+    if(!tcPreenchido && tc.co_nucleos){
+      tcPreenchido=true;
+      tc.co_nucleos.forEach((v,i)=>{
+        if(v!==null&&v!==undefined&&i<8){
+          const el=$("tc-co-"+i); el.value=Math.max(-30,Math.min(0,v));
+          el.dispatchEvent(new Event("input"));
+        }
+      });
+    }
+  }
   $("tc-estado").textContent=texto||"…";
   $("tc-controles").style.display=amd?"none":"";
+  $("tc-amd").style.display=amd?"":"none";
+  $("tc-amd-aplicar").disabled=!ativo||!amd;
+  $("tc-amd-reset").disabled=!ativo||!amd;
   $("tc-aplicar").disabled=!ativo||!intel;
   $("tc-reset").disabled=!ativo||!intel;
   $("tc-ler").disabled=!ativo;
