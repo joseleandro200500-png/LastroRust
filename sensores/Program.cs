@@ -297,7 +297,8 @@ namespace LastroSensores
             }
             catch
             {
-                return false;
+                // Fail-closed: erro ao conferir recusa o caminho.
+                return true;
             }
         }
 
@@ -333,6 +334,20 @@ namespace LastroSensores
         // confia no argv (B1). Devolve o erro, ou null se confere.
         private static string ConferirPresentMon()
         {
+            FileStream trava;
+            string erro = ConferirPresentMon(out trava);
+            if (trava != null) trava.Dispose();
+            return erro;
+        }
+
+        // Igual, mas devolve o arquivo aberto com FileShare.Read
+        // (sem escrita/exclusão por terceiros) para o chamador
+        // segurar até o Process.Start — fecha a janela TOCTOU
+        // entre conferir o hash e executar. Quem chama dispõe
+        // a trava logo após o Start; em erro ela vem null.
+        private static string ConferirPresentMon(out FileStream trava)
+        {
+            trava = null;
             if (string.IsNullOrEmpty(_presentmonPath))
                 return "PresentMon não informado";
             if (!DentroDaPastaSessao(_presentmonPath))
@@ -346,22 +361,31 @@ namespace LastroSensores
                 return "PresentMon não encontrado: " + _presentmonPath;
             try
             {
+                trava = new FileStream(_presentmonPath,
+                    FileMode.Open, FileAccess.Read,
+                    FileShare.Read);
                 using (var sha = SHA256.Create())
-                using (var arquivo = new FileStream(_presentmonPath,
-                           FileMode.Open, FileAccess.Read,
-                           FileShare.Read))
                 {
-                    byte[] hash = sha.ComputeHash(arquivo);
+                    byte[] hash = sha.ComputeHash(trava);
                     var sb = new StringBuilder(hash.Length * 2);
                     foreach (byte b in hash) sb.Append(b.ToString("x2"));
                     if (!string.Equals(sb.ToString(), PRESENTMON_SHA256,
                             StringComparison.OrdinalIgnoreCase))
+                    {
+                        trava.Dispose();
+                        trava = null;
                         return "SHA-256 do PresentMon não confere; " +
                                "execução recusada";
+                    }
                 }
             }
             catch (Exception ex)
             {
+                if (trava != null)
+                {
+                    trava.Dispose();
+                    trava = null;
+                }
                 return "conferir o PresentMon falhou: " + ex.Message;
             }
             return null;
@@ -2528,7 +2552,9 @@ namespace LastroSensores
                 "--exclude PresentMon-2.6.1-x64.exe";
             // CSV de execução anterior não renova heartbeat (B8).
             Interlocked.Exchange(ref _ultimoCsvMs, 0);
-            string erroConferencia = ConferirPresentMon();
+            FileStream travaPresentMon;
+            string erroConferencia =
+                ConferirPresentMon(out travaPresentMon);
             if (erroConferencia != null)
                 throw new InvalidOperationException(
                     "PresentMon recusado: " + erroConferencia);
@@ -2543,7 +2569,18 @@ namespace LastroSensores
                 CreateNoWindow = true,
                 WorkingDirectory = Path.GetDirectoryName(_presentmonPath)
             };
-            using (var processo = Process.Start(inicio))
+            Process processoIniciado;
+            try
+            {
+                // Trava (FileShare.Read) segurada até o Start:
+                // ninguém troca o exe entre o hash e a execução.
+                processoIniciado = Process.Start(inicio);
+            }
+            finally
+            {
+                travaPresentMon.Dispose();
+            }
+            using (var processo = processoIniciado)
             {
                 if (processo == null)
                     throw new InvalidOperationException(
@@ -2659,7 +2696,9 @@ namespace LastroSensores
             {
                 // Limpeza também executa o PresentMon: mesmo
                 // hash/pasta conferidos, ou não executa (B1).
-                string erroConferencia = ConferirPresentMon();
+                FileStream travaPresentMon;
+                string erroConferencia =
+                    ConferirPresentMon(out travaPresentMon);
                 if (erroConferencia != null)
                 {
                     LogOverlay("limpeza da sessão ETW recusada: " +
@@ -2676,11 +2715,35 @@ namespace LastroSensores
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
-                using (var limpeza = Process.Start(inicio))
+                Process limpezaIniciada;
+                try
                 {
-                    if (limpeza != null && !limpeza.WaitForExit(5000))
+                    limpezaIniciada = Process.Start(inicio);
+                }
+                finally
+                {
+                    travaPresentMon.Dispose();
+                }
+                using (var limpeza = limpezaIniciada)
+                {
+                    if (limpeza != null)
                     {
-                        try { limpeza.Kill(); } catch { }
+                        // Drena stdout/stderr (descartando): sem
+                        // leitura, saída maior que o buffer do
+                        // pipe travaria o filho até o timeout.
+                        // O redirect fica: sem ele o filho
+                        // herdaria o stdout do sidecar (pipe
+                        // JSON para o app).
+                        limpeza.OutputDataReceived +=
+                            (remetente, evento) => { };
+                        limpeza.ErrorDataReceived +=
+                            (remetente, evento) => { };
+                        limpeza.BeginOutputReadLine();
+                        limpeza.BeginErrorReadLine();
+                        if (!limpeza.WaitForExit(5000))
+                        {
+                            try { limpeza.Kill(); } catch { }
+                        }
                     }
                 }
             }

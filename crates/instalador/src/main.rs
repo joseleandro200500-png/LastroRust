@@ -731,21 +731,22 @@ fn criar_atalho(destino_lnk: &Path, alvo: &Path) -> Result<(), String> {
     if let Some(pasta) = destino_lnk.parent() {
         std::fs::create_dir_all(pasta).map_err(|e| format!("atalho: {e}"))?;
     }
-    let esc = |p: &Path| p.display().to_string().replace('\'', "''");
+    // Caminhos via ambiente, nunca interpolados no script: o
+    // escape de apóstrofo não cobre aspas tipográficas (‘ ’ ‚ ‛),
+    // que o PowerShell 5.1 também aceita como delimitador.
     // WScript.Shell cria o .lnk; IconLocation aponta para o exe,
     // então o ícone embutido aparece no atalho.
-    let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{destino}');\
-         $s.TargetPath='{alvo}';$s.WorkingDirectory='{pasta}';\
-         $s.IconLocation='{alvo},0';\
-         $s.Description='Lastro Rust — monitor de hardware (Edição Leandro)';\
-         $s.Save()",
-        destino = esc(destino_lnk),
-        alvo = esc(alvo),
-        pasta = esc(alvo.parent().unwrap_or(alvo)),
-    );
+    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LASTRO_DESTINO);\
+                  $s.TargetPath=$env:LASTRO_ALVO;\
+                  $s.WorkingDirectory=$env:LASTRO_PASTA;\
+                  $s.IconLocation=\"$($env:LASTRO_ALVO),0\";\
+                  $s.Description='Lastro Rust — monitor de hardware (Edição Leandro)';\
+                  $s.Save()";
     let status = std::process::Command::new(powershell_exe()?)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("LASTRO_DESTINO", destino_lnk)
+        .env("LASTRO_ALVO", alvo)
+        .env("LASTRO_PASTA", alvo.parent().unwrap_or(alvo))
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .status()
         .map_err(|e| format!("atalho: {e}"))?;
     if status.success() && destino_lnk.exists() {
@@ -763,12 +764,12 @@ fn criar_atalho(destino_lnk: &Path, alvo: &Path) -> Result<(), String> {
 /// `None` = não consegui ler (quem chama NÃO apaga no escuro).
 #[cfg(windows)]
 fn alvo_atalho(destino_lnk: &Path) -> Option<PathBuf> {
-    let esc = destino_lnk.display().to_string().replace('\'', "''");
-    let script = format!(
-        "(New-Object -ComObject WScript.Shell).CreateShortcut('{esc}').TargetPath"
-    );
+    // Caminho via ambiente, mesmo motivo de `criar_atalho`.
+    let script =
+        "(New-Object -ComObject WScript.Shell).CreateShortcut($env:LASTRO_DESTINO).TargetPath";
     let saida = std::process::Command::new(powershell_exe().ok()?)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("LASTRO_DESTINO", destino_lnk)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .ok()?;
     if !saida.status.success() {
@@ -1671,10 +1672,17 @@ fn limpeza_final() -> i32 {
                     .map(|n| n.to_string_lossy().starts_with("LastroRust-Limpeza-"))
                     .unwrap_or(false)
             {
+                // Caminho via ambiente, nunca interpolado: se o
+                // %TEMP%/usuário contiver &, |, ^, % ou ", o parser
+                // do cmd não interpreta como comando/variável. /D
+                // impede AutoRun do registro; /F /Q apaga também
+                // somente leitura, sem pedir confirmação.
                 let _ = std::process::Command::new(cmd)
+                    .env("LASTRO_ALVO", &eu_texto)
                     .args([
+                        "/D",
                         "/C",
-                        &format!("ping 127.0.0.1 -n 3 > nul & del \"{eu_texto}\""),
+                        "ping 127.0.0.1 -n 3 > nul & del /F /Q \"%LASTRO_ALVO%\"",
                     ])
                     .spawn();
             }
@@ -2831,7 +2839,15 @@ mod janela {
   #principal{{background:#2dd4bf;color:#04241f;font-weight:700}}
   #principal:disabled{{opacity:.5;cursor:default}}
   #cancelar{{background:#16233a;color:#e2e8f0;border:1px solid #22334f}}
-  .rodape{{color:#64748b;font-size:12px;margin-top:22px;line-height:1.6}}
+  button:focus-visible,input:focus-visible,a:focus-visible{{
+        outline:2px solid #2dd4bf;outline-offset:2px}}
+  button{{transition:filter .15s,background .15s}}
+  #principal:hover:not(:disabled){{filter:brightness(1.08)}}
+  #cancelar:hover{{background:#1d2f4d}}
+  @media (prefers-reduced-motion:reduce){{
+    *{{transition:none!important}}
+  }}
+  .rodape{{color:#8fa4bd;font-size:12px;margin-top:22px;line-height:1.6}}
 </style></head><body>
 <h1>{titulo} <span>{VERSAO}</span></h1>
 <p>{subtitulo}</p>

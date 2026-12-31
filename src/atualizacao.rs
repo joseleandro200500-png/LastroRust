@@ -547,7 +547,19 @@ pub fn assinatura_manifesto_confere(
 /// privada passa por aqui. Campo mod 2^255-19 em radix 2^51,
 /// ponto em coordenadas afins; lento o bastante para não
 /// importar (uma verificação por atualização) e conferido
-/// contra vetor gerado pelo OpenSSL nos testes.
+/// contra vetor gerado pelo OpenSSL e vetor da RFC 8032 nos
+/// testes.
+///
+/// Estrita (item 1.1 parcial, sem embutir chave): além de `S`
+/// em `1..L`, `y` canônico e ponto na curva, `A` e `R` de
+/// pequena ordem (ordem dividindo o cofator 8, ou seja
+/// `[8]P` = identidade) são REJEITADOS, e a equação conferida
+/// é a sem cofator `[S]B == R + [H(R,A,M)]A`. A equação só com
+/// cofator (`[8][S]B == [8]R + [8][H]A`) sozinha é mais fraca
+/// — aceita assinatura maleável deslocada por ponto de pequena
+/// ordem —, então ela não substitui a sem cofator aqui; com a
+/// rejeição de pequena ordem, a sem cofator é a leitura estrita
+/// (equivalente, nesse ponto, ao `verify_strict` do dalek).
 mod ed25519 {
     use sha2::{Digest, Sha512};
 
@@ -800,6 +812,34 @@ mod ed25519 {
         saida
     }
 
+    /// Ponto de pequena ordem: ordem dividindo o cofator 8,
+    /// isto é, `[8]P` é a identidade `(0, 1)` (três duplicações
+    /// pela fórmula de soma, que é completa nesta curva — vale
+    /// também para identidade e pontos de ordem 2/4/8). Cobre
+    /// os 8 pontos canônicos de pequena ordem e as variantes
+    /// com `x = 0` e bit de sinal 1 ("zero negativo", que
+    /// descomprime para identidade/`(0, -1)`), sem depender de
+    /// lista negra de codificações. Quem chama já garantiu
+    /// ponto na curva com `y` canônico (`descomprimir`).
+    fn eh_pequena_ordem(ponto: &Ponto, d: &Fe) -> bool {
+        let mut resultado = *ponto;
+        for _ in 0..3 {
+            resultado = somar_pontos(&resultado, &resultado, d);
+        }
+        eh_zero(&resultado.0) && igual(&resultado.1, &[1, 0, 0, 0, 0])
+    }
+
+    /// Só para os testes: a codificação descomprime para um
+    /// ponto de pequena ordem?
+    #[cfg(test)]
+    pub(super) fn codificacao_pequena_ordem(bytes: &[u8; 32]) -> bool {
+        let d = constante_d();
+        match descomprimir(bytes, &d) {
+            Some(ponto) => eh_pequena_ordem(&ponto, &d),
+            None => false,
+        }
+    }
+
     fn ponto_base(d: &Fe) -> Ponto {
         // By = 4/5; Bx é a raiz par.
         let by = multiplicar(&[4, 0, 0, 0, 0], &inverter(&[5, 0, 0, 0, 0]));
@@ -842,8 +882,13 @@ mod ed25519 {
         let Some(ponto_r) = descomprimir(&r_bytes, &d) else {
             return false;
         };
-        if eh_zero(&ponto_a.0) && igual(&ponto_a.1, &[1, 0, 0, 0, 0]) {
-            return false; // chave identidade não assina nada
+        // Pequena ordem em A ou em R não assina nada: sem esta
+        // rejeição, chave/R de ordem 2/4/8 (não só a identidade)
+        // permitiria assinatura forjável/maleável para a mesma
+        // mensagem. Rejeita antes de qualquer multiplicação
+        // escalar cara.
+        if eh_pequena_ordem(&ponto_a, &d) || eh_pequena_ordem(&ponto_r, &d) {
+            return false;
         }
         let mut hasher = Sha512::new();
         hasher.update(r_bytes);
@@ -2335,6 +2380,77 @@ mod testes {
             "versao=0.9.1\nOutro.exe={h1}\nLastroRust.exe={h1}\nLastroRust-Instalador.exe={h2}\n"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn ed25519_vetor_rfc8032_e_pequena_ordem() {
+        // RFC 8032, seção 7.1, TEST 1: mensagem vazia.
+        let chave_rfc: [u8; 32] = hex_para_bytes(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let assinatura_rfc = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+        assert!(assinatura_manifesto_confere(
+            b"",
+            assinatura_rfc,
+            &chave_rfc
+        ));
+        // A e R honestos NÃO são de pequena ordem (o teste de
+        // rejeição abaixo não pode ser um "rejeita tudo").
+        let r_rfc: [u8; 32] =
+            hex_para_bytes(&assinatura_rfc[..64]).unwrap().try_into().unwrap();
+        assert!(!ed25519::codificacao_pequena_ordem(&chave_rfc));
+        assert!(!ed25519::codificacao_pequena_ordem(&r_rfc));
+
+        // Os 8 pontos canônicos de pequena ordem (ordens 1, 2,
+        // 4 e 8; conferidos por aritmética independente da
+        // curva: [8]P = identidade em todos) mais as variantes
+        // "zero negativo" (x = 0 com bit de sinal 1), que
+        // descomprimem para identidade/(0, -1).
+        let pequena_ordem = [
+            // identidade (ordem 1) e zero negativo dela
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            // (0, -1), ordem 2, e zero negativo dele
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            // y = 0, ordem 4 (dois sinais de x)
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            // ordem 8 (quatro pontos)
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        ];
+        for codificacao in pequena_ordem {
+            let bytes: [u8; 32] =
+                hex_para_bytes(codificacao).unwrap().try_into().unwrap();
+            assert!(
+                ed25519::codificacao_pequena_ordem(&bytes),
+                "não detectou pequena ordem: {codificacao}"
+            );
+            // Como chave pública A (assinatura RFC intacta):
+            // rejeitado, mesmo a equação nem sendo alcançada.
+            assert!(
+                !assinatura_manifesto_confere(b"", assinatura_rfc, &bytes),
+                "aceitou A de pequena ordem: {codificacao}"
+            );
+            // Como R (S da RFC mantido, chave honesta):
+            // rejeitado idem.
+            let assinatura_r_pequeno =
+                format!("{codificacao}{}", &assinatura_rfc[64..]);
+            assert!(
+                !assinatura_manifesto_confere(
+                    b"",
+                    &assinatura_r_pequeno,
+                    &chave_rfc
+                ),
+                "aceitou R de pequena ordem: {codificacao}"
+            );
+        }
     }
 
     #[test]

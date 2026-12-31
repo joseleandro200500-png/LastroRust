@@ -56,6 +56,11 @@ namespace LastroSensores
         private static bool _temOriginais;
         private static double _origCoreMv, _origCacheMv, _origIgpuMv;
         private static ulong _origPlMsr;
+        // _origPlMsr só vale se a leitura de PL conferiu; sem
+        // isso Restaurar não escreve MSR_PKG_POWER_LIMIT (nunca
+        // gravar 0 por leitura que falhou).
+        private static bool _temOrigPlMsr;
+        private static bool _plAlterado;
         private static bool _aplicado;
         private static bool _travado;
 
@@ -70,6 +75,9 @@ namespace LastroSensores
             uint codigo, byte[] entrada, int tamanhoEntrada,
             byte[] saida, int tamanhoSaida, out int retornados,
             IntPtr overlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentThread();
@@ -169,9 +177,11 @@ namespace LastroSensores
                         CodigoIoctl(0x821), modulo, modulo.Length,
                         null, 0, out retornados, IntPtr.Zero))
                 {
+                    int erro = Marshal.GetLastWin32Error();
+                    CloseHandle(_dispositivo);
+                    _dispositivo = IntPtr.Zero;
                     _erroAbertura = "o PawnIO recusou o módulo " +
-                        "IntelMSR (erro " +
-                        Marshal.GetLastWin32Error() + ").";
+                        "IntelMSR (erro " + erro + ").";
                     Log("tuning cpu: " + _erroAbertura);
                     return false;
                 }
@@ -182,6 +192,13 @@ namespace LastroSensores
             }
             catch (Exception ex)
             {
+                if (!_moduloCarregado &&
+                    _dispositivo != IntPtr.Zero &&
+                    _dispositivo != new IntPtr(-1))
+                {
+                    CloseHandle(_dispositivo);
+                    _dispositivo = IntPtr.Zero;
+                }
                 _erroAbertura = "falha ao abrir o Tuning CPU: " +
                     ex.Message;
                 Log("tuning cpu: " + _erroAbertura);
@@ -274,8 +291,19 @@ namespace LastroSensores
             if (!EscreverMsr(MSR_OC_MAILBOX,
                     Mailbox(plano, 0x10, 0)))
                 return false;
-            ulong resposta;
-            if (!LerMsr(MSR_OC_MAILBOX, out resposta))
+            // Resposta válida: bit ocupado (63) limpo e código
+            // de erro do mailbox (bits 39:32) zero. Espera curta
+            // o comando terminar em vez de decodificar payload
+            // velho/ocupado.
+            ulong resposta = 0;
+            for (int tentativa = 0; tentativa < 100; tentativa++)
+            {
+                if (!LerMsr(MSR_OC_MAILBOX, out resposta))
+                    return false;
+                if ((resposta & (1UL << 63)) == 0) break;
+                if (tentativa == 99) return false;
+            }
+            if (((resposta >> 32) & 0xFF) != 0)
                 return false;
             mv = DecodificarOffset((uint)(resposta & 0xFFFFFFFF));
             return true;
@@ -455,7 +483,8 @@ namespace LastroSensores
                         return;
                     }
                 }
-                if (double.IsNaN(pl1W) || double.IsNaN(pl2W))
+                if (double.IsNaN(pl1W) || double.IsInfinity(pl1W) ||
+                    double.IsNaN(pl2W) || double.IsInfinity(pl2W))
                 {
                     EnviarEstado(pastaSessao,
                         "PL1/PL2 inválidos; nada aplicado.", true);
@@ -488,7 +517,6 @@ namespace LastroSensores
                     _origCoreMv = antes.CoreMv ?? 0;
                     _origCacheMv = antes.CacheMv ?? 0;
                     _origIgpuMv = antes.IgpuMv ?? 0;
-                    _origPlMsr = antes.PlMsr;
                     _temOriginais = true;
                     Log("tuning cpu: originais guardados core=" +
                         _origCoreMv.ToString("0.0",
@@ -498,13 +526,24 @@ namespace LastroSensores
                         " igpu=" + _origIgpuMv.ToString("0.0",
                             CultureInfo.InvariantCulture) +
                         " pl_msr=0x" +
-                        _origPlMsr.ToString("X16"));
+                        antes.PlMsr.ToString("X16"));
                 }
+                // Original do PL só com leitura que conferiu, e
+                // só enquanto ainda não escrevemos PL nesta
+                // sessão (senão guardaria valor já alterado).
+                if (!_temOrigPlMsr && !_plAlterado &&
+                    antes.WattsPasso > 0 && antes.Pl1W.HasValue)
+                {
+                    _origPlMsr = antes.PlMsr;
+                    _temOrigPlMsr = true;
+                }
+                bool algumaEscrita = false;
                 bool escreveu = NaCpu0(() =>
                 {
-                    bool ok = EscreverOffset(0, coreMv);
-                    ok = EscreverOffset(2, cacheMv) && ok;
-                    ok = EscreverOffset(1, igpuMv) && ok;
+                    bool okCore = EscreverOffset(0, coreMv);
+                    bool okCache = EscreverOffset(2, cacheMv);
+                    bool okIgpu = EscreverOffset(1, igpuMv);
+                    bool okPl = true;
                     if (antes.WattsPasso > 0)
                     {
                         ulong novo = antes.PlMsr;
@@ -517,10 +556,13 @@ namespace LastroSensores
                         novo = (novo & ~0x7FFFUL) | p1;
                         novo = (novo & ~(0x7FFFUL << 32)) |
                                (p2 << 32);
-                        ok = EscreverMsr(MSR_PKG_POWER_LIMIT,
-                            novo) && ok;
+                        okPl = EscreverMsr(MSR_PKG_POWER_LIMIT,
+                            novo);
+                        algumaEscrita |= okPl;
+                        _plAlterado |= okPl;
                     }
-                    return ok;
+                    algumaEscrita |= okCore || okCache || okIgpu;
+                    return okCore && okCache && okIgpu && okPl;
                 });
                 Leitura depois = LerTudo();
                 // Firmware que trava undervolt (Plundervolt) aceita
@@ -530,7 +572,11 @@ namespace LastroSensores
                      Math.Abs(depois.CoreMv.Value) < 2) ||
                     (cacheMv < -5 && depois.CacheMv.HasValue &&
                      Math.Abs(depois.CacheMv.Value) < 2);
-                _aplicado = escreveu;
+                // Falha parcial também conta: o que escreveu
+                // precisa ser restaurado depois. E aplicar de
+                // novo sem escrever nada não apaga um aplicado
+                // anterior ainda vigente.
+                _aplicado = _aplicado || algumaEscrita;
                 string resumo =
                     "Pedido × aceito — Core " +
                     coreMv.ToString("0", CultureInfo.InvariantCulture) +
@@ -570,8 +616,9 @@ namespace LastroSensores
                     bool r = EscreverOffset(0, _origCoreMv);
                     r = EscreverOffset(2, _origCacheMv) && r;
                     r = EscreverOffset(1, _origIgpuMv) && r;
-                    r = EscreverMsr(MSR_PKG_POWER_LIMIT,
-                        _origPlMsr) && r;
+                    if (_temOrigPlMsr)
+                        r = EscreverMsr(MSR_PKG_POWER_LIMIT,
+                            _origPlMsr) && r;
                     return r;
                 });
                 Log("tuning cpu restaurado aos originais (" +
@@ -579,6 +626,7 @@ namespace LastroSensores
                 if (ok)
                 {
                     _aplicado = false;
+                    _plAlterado = false;
                     _travado = false;
                 }
             }

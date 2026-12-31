@@ -91,7 +91,10 @@ if ($GerarChave) {
     & $openssl genpkey -algorithm ED25519 -out $chave
     if ($LASTEXITCODE -ne 0) { throw "openssl genpkey falhou" }
     # Permissão restrita: só o teu usuário lê a chave privada.
-    & icacls $chave /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+    # Pelo SID, não pelo nome: nome com espaço/domínio pode
+    # resolver para outra conta ou falhar no icacls.
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $chave /inheritance:r /grant:r "*$($sid):F" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "icacls não restringiu a permissão de $chave — confira manualmente quem pode ler esse arquivo."
     }

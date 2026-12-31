@@ -296,6 +296,38 @@ fn confirmar_nativo(janela: &Window, titulo: &str, texto: &str) -> bool {
     resposta == 6 // IDYES
 }
 
+/// Caminho absoluto do `explorer.exe` da pasta do Windows, via
+/// `GetWindowsDirectoryW` (mesmo padrão de `coleta.rs`/
+/// `tuning.rs` para DLLs da System32): nunca o nome solto
+/// `explorer.exe`, que o Windows procuraria também na pasta do
+/// programa/PATH — um `explorer.exe` plantado ao lado do
+/// portátil não pode ser o executado. Sem diretório do Windows
+/// legível, recusa (sem fallback para nome solto).
+#[cfg(windows)]
+fn explorer_exe() -> Result<std::path::PathBuf, String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWindowsDirectoryW(buffer: *mut u16, tamanho: u32) -> u32;
+        fn GetLastError() -> u32;
+    }
+    let mut buffer = [0u16; 512];
+    let tamanho =
+        unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if tamanho == 0 || tamanho as usize >= buffer.len() {
+        return Err(format!(
+            "não achei a pasta do Windows para abrir o Explorer (código {})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let diretorio = String::from_utf16_lossy(&buffer[..tamanho as usize]);
+    let caminho = std::path::PathBuf::from(diretorio).join("explorer.exe");
+    if caminho.is_absolute() {
+        Ok(caminho)
+    } else {
+        Err("caminho do Explorer não é absoluto; recusado".into())
+    }
+}
+
 /// Id de fan vindo da página: texto curto, sem controles.
 #[cfg(windows)]
 fn id_fan_valido(id: &str) -> bool {
@@ -670,9 +702,15 @@ impl App {
             "abrir-pasta-dados" => {
                 let pasta = core::pasta_dados();
                 let _ = std::fs::create_dir_all(&pasta);
-                if let Err(erro) =
-                    std::process::Command::new("explorer.exe").arg(&pasta).spawn()
-                {
+                // Explorer só pelo caminho absoluto da pasta do
+                // Windows (ver `explorer_exe`), nunca nome solto.
+                let resultado = explorer_exe().and_then(|explorer| {
+                    std::process::Command::new(explorer)
+                        .arg(&pasta)
+                        .spawn()
+                        .map_err(|erro| erro.to_string())
+                });
+                if let Err(erro) = resultado {
                     self.aviso(format!("Não consegui abrir a pasta: {erro}"), true);
                 }
             }

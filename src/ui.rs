@@ -12,7 +12,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   :root{
     --fundo:#070d16;--fundo2:#0a1322;--painel:#101b2d;--painel2:#15243c;
     --painel3:#0c1626;--borda:#213451;--borda-suave:#1a2a44;
-    --texto:#edf4fb;--fraco:#a7b8cc;--fraco2:#7f93ab;--teal:#2dd4bf;
+    --texto:#edf4fb;--fraco:#a7b8cc;--fraco2:#92a7c0;--teal:#2dd4bf;
     --teal-escuro:#04241f;--ambar:#fbbf24;--vermelho:#fb7185;--azul:#38bdf8;
     --raio:16px;--raio-p:11px;--sombra:0 14px 34px rgba(0,0,0,.24);
   }
@@ -31,14 +31,15 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   nav{width:222px;flex:0 0 222px;background:rgba(9,17,30,.88);
     border-right:1px solid var(--borda-suave);padding:20px 14px 16px;
     display:flex;flex-direction:column;gap:3px;overflow-y:auto}
-  .marca-linha{display:flex;align-items:center;gap:11px;padding:2px 8px 4px}
+  .marca-linha{display:flex;align-items:center;gap:11px;padding:2px 8px 16px}
+  .marca-texto{display:flex;flex-direction:column;gap:1px;min-width:0}
   .marca-icone{width:36px;height:36px;flex:0 0 36px;border-radius:11px;
     background:linear-gradient(145deg,#134e4a,#0f766e);display:grid;place-items:center;
     box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 8px 18px rgba(0,0,0,.28)}
   .marca-icone svg{width:21px;height:21px;stroke:#ccfbf1}
   nav .marca{font-size:19px;font-weight:750;letter-spacing:-.02em;line-height:1.1}
   nav .marca span{color:var(--teal)}
-  nav .sub{color:var(--fraco2);font-size:11px;padding:0 8px 16px 55px;margin-top:-8px}
+  nav .sub{color:var(--fraco2);font-size:11px;padding:0;margin:0}
   nav button{display:flex;align-items:center;gap:11px;background:none;border:1px solid transparent;
     color:var(--fraco);text-align:left;padding:9px 11px;border-radius:12px;
     font-size:14px;cursor:pointer;transition:background .16s,color .16s,border-color .16s}
@@ -115,6 +116,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   tbody tr:hover{background:rgba(45,212,191,.055)}
   tr:last-child td{border-bottom:none}
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .tabela-scroll{overflow-x:auto;border-radius:14px;border:1px solid var(--borda-suave)}
+  .tabela-scroll table{display:table;width:100%;border:none;border-radius:0}
   /* ---------- Sensores estilo HWiNFO (0.6.0) ---------- */
   .sensores-barra{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:20px 0 12px}
   .sensores-barra input[type=search]{margin:0;flex:1;min-width:210px}
@@ -122,7 +125,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   button.icone{display:inline-flex;align-items:center;gap:8px}
   button.icone svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.9;
     stroke-linecap:round;stroke-linejoin:round}
-  .tabela-sensores{max-height:calc(100vh - 250px);overflow:auto;border:1px solid var(--borda-suave);
+  .tabela-sensores{min-height:280px;max-height:calc(100vh - 250px);overflow:auto;border:1px solid var(--borda-suave);
     border-radius:14px;background:rgba(11,20,35,.94);box-shadow:var(--sombra)}
   .tabela-sensores table{border:none;border-radius:0;background:transparent}
   .tabela-sensores thead th{position:sticky;top:0;z-index:3;background:#14243e;
@@ -240,7 +243,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .modelo-previa .rot{color:#96a2b2}
   .fan-cartao{margin-bottom:16px}
   .fan-linha{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px}
-  .fan-linha input[type=range]{flex:1;min-width:190px;width:auto}
+  .fan-linha input[type=range]{flex:1 1 160px;min-width:120px;width:auto}
   .fan-linha input[type=number]{width:88px;text-align:right;font-variant-numeric:tabular-nums}
   .fan-rpm{font-size:21px;font-weight:760;letter-spacing:-.02em;min-width:118px;
     font-variant-numeric:tabular-nums}
@@ -250,14 +253,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   @media (max-width:980px){.duas{grid-template-columns:1fr}}
   @media (max-width:760px){
     nav{width:70px;flex-basis:70px;padding:16px 10px}
-    nav .marca,nav .sub,nav button span,nav .rodape .rodape-texto{display:none}
+    nav .marca-texto,nav button span,nav .rodape .rodape-texto{display:none}
     .marca-linha{justify-content:center;padding:0 0 14px}
     nav button{justify-content:center;padding:11px 0}
     nav .rodape{text-align:center}
     main{padding:22px 16px 40px}
     .grade{grid-template-columns:1fr}
     .cartao .valor{font-size:30px}
-    table{display:block;overflow-x:auto}
   }
   @media (min-width:1800px){
     body{font-size:15px}.pagina{max-width:1380px}
@@ -276,8 +278,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     font-weight:650;font-size:14px}
   .tu-slider-faixa{color:var(--fraco2);font-size:12px;font-weight:550;
     font-variant-numeric:tabular-nums}
-  .tu-slider-linha{display:flex;align-items:center;gap:12px;margin-top:8px}
-  .tu-slider-linha input[type=range]{flex:1;min-width:160px;width:auto}
+  .tu-slider-linha{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;margin-top:8px}
+  .tu-slider-linha input[type=range]{flex:1 1 160px;min-width:120px;width:auto}
   .tu-slider-linha input[type=number]{width:96px;text-align:right;
     font-variant-numeric:tabular-nums}
   .tu-unidade{color:var(--fraco);font-size:12.5px;min-width:34px}
@@ -286,7 +288,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   .tu-perfil{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
     padding:10px 0;border-bottom:1px solid var(--borda-suave)}
   .tu-perfil:last-child{border-bottom:none}
-  .tu-perfil input[type=text]{width:210px}
+  .tu-perfil input[type=text]{flex:1 1 180px;min-width:150px;max-width:260px}
   /* ---------- Liquid Glass (0.8.0) ----------
      Vidro de verdade: acrílico do Windows 11 atrás da janela
      (DWM, main.rs), superfícies translúcidas com desfoque +
@@ -305,13 +307,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
       linear-gradient(165deg,rgba(10,22,38,.80),rgba(6,12,22,.86));
     position:relative}
   body:not(.sem-vidro)::before,body:not(.sem-vidro)::after{
-    content:"";position:fixed;border-radius:50%;filter:blur(70px);
-    pointer-events:none;z-index:0}
-  body:not(.sem-vidro)::before{width:520px;height:520px;top:-210px;right:-130px;
-    background:radial-gradient(circle,rgba(45,212,191,.42),transparent 68%);
+    content:"";position:fixed;border-radius:50%;
+    pointer-events:none;z-index:0;will-change:transform}
+  body:not(.sem-vidro)::before{width:680px;height:680px;top:-260px;right:-180px;
+    background:radial-gradient(circle,rgba(45,212,191,.22) 0%,rgba(45,212,191,.06) 42%,transparent 70%);
     animation:aurora-flutuar 26s ease-in-out infinite alternate}
-  body:not(.sem-vidro)::after{width:560px;height:560px;bottom:-250px;left:-160px;
-    background:radial-gradient(circle,rgba(139,92,246,.36),transparent 68%);
+  body:not(.sem-vidro)::after{width:720px;height:720px;bottom:-300px;left:-200px;
+    background:radial-gradient(circle,rgba(139,92,246,.20) 0%,rgba(139,92,246,.05) 42%,transparent 70%);
     animation:aurora-flutuar 32s ease-in-out infinite alternate-reverse}
   @keyframes aurora-flutuar{
     from{transform:translate(0,0) scale(1)}
@@ -325,7 +327,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     border-right:1px solid rgba(255,255,255,.13);
     box-shadow:inset -1px 0 0 rgba(255,255,255,.05),18px 0 44px rgba(0,0,0,.22)}
   body:not(.sem-vidro) .cartao,body:not(.sem-vidro) table,
-  body:not(.sem-vidro) .tabela-sensores,body:not(.sem-vidro) .pecas-arvore,
+  body:not(.sem-vidro) .tabela-sensores,body:not(.sem-vidro) .tabela-scroll,
+  body:not(.sem-vidro) .pecas-arvore,
   body:not(.sem-vidro) .estado-vazio,body:not(.sem-vidro) .estado-pill{
     background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,.035) 46%,rgba(12,24,42,.42));
     -webkit-backdrop-filter:blur(18px) saturate(170%);
@@ -333,7 +336,8 @@ pub const HTML: &str = r##"<!DOCTYPE html>
     border:1px solid rgba(255,255,255,.15);
     box-shadow:inset 0 1px 0 rgba(255,255,255,.30),
       inset 0 -14px 24px rgba(255,255,255,.035),0 16px 38px rgba(0,0,0,.30)}
-  body:not(.sem-vidro) .tabela-sensores table{background:transparent;
+  body:not(.sem-vidro) .tabela-sensores table,
+  body:not(.sem-vidro) .tabela-scroll table{background:transparent;
     -webkit-backdrop-filter:none;backdrop-filter:none;border:none;box-shadow:none}
   /* cabeçalho fixo da tabela densa: vidro mais fechado para o
      texto rolar por baixo sem perder leitura */
@@ -418,23 +422,25 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 <nav>
   <div class="marca-linha">
     <div class="marca-icone"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round"><path d="M4 17c3-1 4-8 8-8s5 7 8 8"/><path d="M4 20h16"/></svg></div>
-    <div class="marca">Lastro <span>Rust</span></div>
+    <div class="marca-texto">
+      <div class="marca">Lastro <span>Rust</span></div>
+      <div class="sub">Edição Leandro · __VERSAO__</div>
+    </div>
   </div>
-  <div class="sub">Edição Leandro · __VERSAO__</div>
-  <button data-pagina="inicio" class="ativo" title="Início"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5"/><path d="M6.5 10v9h11v-9"/></svg><span>Início</span></button>
-  <button data-pagina="temperaturas" title="Temperaturas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a2 2 0 0 1 4 0v9.3a4.5 4.5 0 1 1-4 0Z"/><path d="M12 9v7"/></svg><span>Temperaturas</span></button>
-  <button data-pagina="sensores" title="Sensores"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4"/></svg><span>Sensores</span></button>
-  <button data-pagina="fans" title="Fans"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M12 10c-1-3 .5-6 3.5-6C17 7 15 10 12 10ZM14 12c3-1 6 .5 6 3.5C17 17 14 15 14 12ZM12 14c1 3-.5 6-3.5 6C7 17 9 14 12 14ZM10 12c-3 1-6-.5-6-3.5C7 7 10 9 10 12Z"/></svg><span>Fans</span></button>
-  <button data-pagina="tuning" title="Tuning GPU"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c4-9 8-11 16-11"/><path d="M4 21h16"/><circle cx="9" cy="13.5" r="1.6"/><circle cx="15" cy="8.5" r="1.6"/></svg><span>Tuning GPU</span></button>
-  <button data-pagina="tuning-cpu" title="Tuning CPU"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><path d="M9.5 15.5 12 9l2.5 6.5"/></svg><span>Tuning CPU</span></button>
-  <button data-pagina="overlay" title="Overlay"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M7 15l3-4 2.5 2.5L15 10l2 3"/></svg><span>Overlay</span></button>
-  <button data-pagina="pecas" title="Peças"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/></svg><span>Peças</span></button>
-  <button data-pagina="energia" title="Energia"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5Z"/></svg><span>Energia</span></button>
-  <button data-pagina="internet" title="Internet"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Internet</span></button>
-  <button data-pagina="programas" title="Programas"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>Programas</span></button>
-  <button data-pagina="historico" title="Histórico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v14h16"/><path d="M7 15l4-5 3 3 5-6"/></svg><span>Histórico</span></button>
-  <button data-pagina="config" title="Configurações"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span>Configurações</span></button>
-  <button data-pagina="sobre" title="Sobre"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span>Sobre<span id="menu-atualizacao" style="display:none;color:var(--teal)"> ●</span></span></button>
+  <button data-pagina="inicio" class="ativo" title="Início" aria-label="Início"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5"/><path d="M6.5 10v9h11v-9"/></svg><span>Início</span></button>
+  <button data-pagina="temperaturas" title="Temperaturas" aria-label="Temperaturas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a2 2 0 0 1 4 0v9.3a4.5 4.5 0 1 1-4 0Z"/><path d="M12 9v7"/></svg><span>Temperaturas</span></button>
+  <button data-pagina="sensores" title="Sensores" aria-label="Sensores"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4"/></svg><span>Sensores</span></button>
+  <button data-pagina="fans" title="Fans" aria-label="Fans"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M12 10c-1-3 .5-6 3.5-6C17 7 15 10 12 10ZM14 12c3-1 6 .5 6 3.5C17 17 14 15 14 12ZM12 14c1 3-.5 6-3.5 6C7 17 9 14 12 14ZM10 12c-3 1-6-.5-6-3.5C7 7 10 9 10 12Z"/></svg><span>Fans</span></button>
+  <button data-pagina="tuning" title="Tuning GPU" aria-label="Tuning GPU"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c4-9 8-11 16-11"/><path d="M4 21h16"/><circle cx="9" cy="13.5" r="1.6"/><circle cx="15" cy="8.5" r="1.6"/></svg><span>Tuning GPU</span></button>
+  <button data-pagina="tuning-cpu" title="Tuning CPU" aria-label="Tuning CPU"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><path d="M9.5 15.5 12 9l2.5 6.5"/></svg><span>Tuning CPU</span></button>
+  <button data-pagina="overlay" title="Overlay" aria-label="Overlay"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M7 15l3-4 2.5 2.5L15 10l2 3"/></svg><span>Overlay</span></button>
+  <button data-pagina="pecas" title="Peças" aria-label="Peças"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/></svg><span>Peças</span></button>
+  <button data-pagina="energia" title="Energia" aria-label="Energia"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5Z"/></svg><span>Energia</span></button>
+  <button data-pagina="internet" title="Internet" aria-label="Internet"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Internet</span></button>
+  <button data-pagina="programas" title="Programas" aria-label="Programas"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>Programas</span></button>
+  <button data-pagina="historico" title="Histórico" aria-label="Histórico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v14h16"/><path d="M7 15l4-5 3 3 5-6"/></svg><span>Histórico</span></button>
+  <button data-pagina="config" title="Configurações" aria-label="Configurações"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span>Configurações</span></button>
+  <button data-pagina="sobre" title="Sobre" aria-label="Sobre"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span>Sobre<span id="menu-atualizacao" style="display:none;color:var(--teal)"> ●</span></span></button>
   <div class="rodape">
     <div><span class="ponto" id="nav-sensores-ponto"></span><span class="rodape-texto">Sensores: <b id="nav-sensores-estado">desligados</b></span></div>
     <div><span class="ponto" id="nav-atualizacao-ponto"></span><span class="rodape-texto">Atualização: <b id="nav-atualizacao-estado">—</b></span></div>
@@ -442,13 +448,13 @@ pub const HTML: &str = r##"<!DOCTYPE html>
   </div>
 </nav>
 <main>
-  <div id="banner"></div>
+  <div id="banner" role="alert"></div>
   <div id="banner-atualizacao">
     <div class="texto" id="banner-atualizacao-texto"></div>
     <button class="acao" id="btn-atualizar-agora">Reiniciar para atualizar</button>
     <button class="acao secundario" id="btn-atualizar-depois">Depois</button>
   </div>
-  <div id="aviso"></div>
+  <div id="aviso" role="status" aria-live="polite"></div>
 
   <!-- INÍCIO -->
   <section class="pagina ativa" id="pg-inicio">
@@ -1012,9 +1018,9 @@ CPU 6% 46°C · GPU 18%</div>
       <div class="detalhe"><span style="color:var(--teal)">■</span> download &nbsp;
       <span style="color:var(--ambar)">■</span> upload</div></div>
     <h2>Interfaces ativas</h2>
-    <table><thead><tr><th>Interface</th><th class="num">Baixando</th><th class="num">Enviando</th>
+    <div class="tabela-scroll"><table><thead><tr><th>Interface</th><th class="num">Baixando</th><th class="num">Enviando</th>
       <th class="num">Sessão ↓</th><th class="num">Sessão ↑</th><th class="num">Link</th></tr></thead>
-      <tbody id="i-interfaces"></tbody></table>
+      <tbody id="i-interfaces"></tbody></table></div>
   </section>
 
   <!-- PROGRAMAS -->
@@ -1024,17 +1030,17 @@ CPU 6% 46°C · GPU 18%</div>
       Encerrar processo fica fora desta versão — aqui é só olhar.</p>
     <div class="duas">
       <div><h2>Mais CPU agora</h2>
-        <table><thead><tr><th>Programa</th><th class="num">PID</th><th class="num">CPU</th></tr></thead>
-        <tbody id="p-cpu"></tbody></table></div>
+        <div class="tabela-scroll"><table><thead><tr><th>Programa</th><th class="num">PID</th><th class="num">CPU</th></tr></thead>
+        <tbody id="p-cpu"></tbody></table></div></div>
       <div><h2>Mais RAM agora</h2>
-        <table><thead><tr><th>Programa</th><th class="num">PID</th><th class="num">RAM</th></tr></thead>
-        <tbody id="p-ram"></tbody></table></div>
+        <div class="tabela-scroll"><table><thead><tr><th>Programa</th><th class="num">PID</th><th class="num">RAM</th></tr></thead>
+        <tbody id="p-ram"></tbody></table></div></div>
     </div>
     <h2>Instalados <span class="nota" id="p-instalados-conta"></span></h2>
     <input type="search" id="p-busca" placeholder="Buscar programa instalado…">
-    <table><thead><tr><th>Nome</th><th>Versão</th><th>Editora</th>
+    <div class="tabela-scroll"><table><thead><tr><th>Nome</th><th>Versão</th><th>Editora</th>
       <th class="num">Tamanho</th><th>Instalado em</th></tr></thead>
-      <tbody id="p-instalados"></tbody></table>
+      <tbody id="p-instalados"></tbody></table></div>
     <div class="linha-botoes">
       <button class="acao secundario" id="p-atualizar">Atualizar lista de instalados</button>
     </div>
@@ -1410,7 +1416,12 @@ window.__estado = function(e){
   const discosTemp = [];
   if(SEN.quadro) for(const hw of SEN.quadro.hardware)
     if(hw.tipo==="Storage") for(const sen of hw.sensores)
-      if(sen.tipo==="Temperature" && sen.valor!==null) discosTemp.push(hw.nome+": "+num(sen.valor,0)+" °C");
+      // Limites de aviso/crítico ("Warning/Critical Temperature")
+      // não são temperatura atual: fora desta lista (aparecem
+      // rotulados como limite na página Peças).
+      if(sen.tipo==="Temperature" && sen.valor!==null &&
+         !/warning|critical/i.test(String(sen.nome||"")))
+        discosTemp.push(hw.nome+": "+num(sen.valor,0)+" °C");
   if(discosTemp.length){
     $("t-discos").innerHTML = discosTemp.length+"<small> disco(s)</small>";
     $("t-discos-d").textContent = discosTemp.join(" · ");
@@ -1627,10 +1638,23 @@ function pecasCategorias(){
         bytes(v.total)+" · usado "+num(usado,1)+"%"));
     }
     // Temperaturas de disco dos sensores completos, quando houver.
+    // O nome do sensor (LibreHardwareMonitor) distingue a leitura
+    // comum dos limites: "Warning Temperature" é o limite de aviso
+    // e "Critical Temperature" o limite crítico do disco — nunca
+    // rotular limite como temperatura comum.
     if(SEN.quadro) for(const hw of SEN.quadro.hardware)
       if(hw.tipo==="Storage") for(const sen of hw.sensores)
-        if(sen.tipo==="Temperature"&&sen.valor!==null)
-          linhas.push(linha("Temperatura — "+hw.nome,num(sen.valor,0)+" °C"));
+        if(sen.tipo==="Temperature"&&sen.valor!==null){
+          const nomeSen=String(sen.nome||"");
+          const rotulo=/warning/i.test(nomeSen)
+            ? "Limite de aviso de temperatura — "+hw.nome
+            : /critical/i.test(nomeSen)
+              ? "Limite crítico de temperatura — "+hw.nome
+              : nomeSen&&!/^temperature$/i.test(nomeSen)
+                ? "Temperatura ("+nomeSen+") — "+hw.nome
+                : "Temperatura — "+hw.nome;
+          linhas.push(linha(rotulo,num(sen.valor,0)+" °C"));
+        }
     cats.push({id:"discos",nome:"Unidades de disco",linhas:linhas.filter(Boolean)});
   }
   if(L&&L.rede&&L.rede.length){
@@ -1667,11 +1691,11 @@ function renderPecas(forcar){
   // Detalhe reconstrói só com a página aberta (valores ao vivo);
   // a árvore à esquerda só muda quando o conjunto muda.
   $("pecas-detalhe").innerHTML=
-    "<table><thead><tr><th>Característica</th><th>Descrição</th></tr></thead><tbody>"+
+    '<div class="tabela-scroll"><table><thead><tr><th>Característica</th><th>Descrição</th></tr></thead><tbody>'+
     cat.linhas.map(([a,b])=>a==="§"
       ? '<tr class="secao"><td colspan="2">'+esc(b)+"</td></tr>"
       : "<tr><td>"+esc(a)+"</td><td>"+esc(b)+"</td></tr>").join("")+
-    "</tbody></table>";
+    "</tbody></table></div>";
 }
 
 
