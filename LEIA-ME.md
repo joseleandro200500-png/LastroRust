@@ -1,4 +1,4 @@
-# Lastro Rust 0.9.14 — Edição Leandro
+# Lastro Rust 0.9.15 — Edição Leandro
 
 Monitor de hardware **universal** para Windows 10/11 de 64 bits:
 lê sensores em qualquer PC, sem código feito para uma placa só.
@@ -9,6 +9,19 @@ sensores completos são um componente opcional declarado — não é
 **Crédito:** inspirado no [Lastro](https://github.com/murilaiooo/lastro),
 de **murilaiooo**, licença Apache 2.0. Nenhum código do original foi
 copiado — esta é uma recriação original.
+
+## Novidades da 0.9.15 — Editor da curva em janela grande
+
+A página Tuning GPU ganhou o botão **Editor da curva (janela
+grande)**: editor da curva tensão×frequência ocupando a área
+útil, com eixos completos (tensão ~700–1225 mV embaixo,
+frequência 500–3500 MHz à esquerda), grade densa, pontos
+visíveis, linha fantasma da curva da placa, ponto de operação
+ao vivo e dica mV/MHz ao passar o mouse. Arrastar/teclado/lock
+são os mesmos do editor pequeno; fechar não perde edições e
+Aplicar continua pelo fluxo atual com leitura de volta.
+Layout inspirado em editores dedicados, sem assets/marca de
+terceiros.
 
 ## Novidades da 0.9.14 — Tuning CPU AMD estilo Ryzen Master
 

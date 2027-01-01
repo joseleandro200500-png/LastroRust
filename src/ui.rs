@@ -272,6 +272,22 @@ pub const HTML: &str = r##"<!DOCTYPE html>
 
   .tu-editor{width:100%;height:320px;display:block;touch-action:none;cursor:crosshair}
   .tu-editor:focus{outline:2px solid rgba(45,212,191,.6);outline-offset:2px}
+  .tu-modal{position:fixed;inset:0;z-index:60;background:rgba(3,7,14,.78);
+    display:none;align-items:stretch;justify-content:center;padding:18px}
+  .tu-modal.aberto{display:flex}
+  .tu-modal-caixa{flex:1;max-width:1500px;display:flex;flex-direction:column;
+    background:var(--painel);border:1px solid var(--borda);border-radius:18px;
+    padding:18px 20px;box-shadow:0 30px 80px rgba(0,0,0,.55)}
+  .tu-modal-topo{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .tu-modal-topo h2{margin:0;font-size:19px}
+  .tu-modal-topo .detalhe{flex:1;min-width:220px}
+  .tu-curva-grande{flex:1;width:100%;min-height:340px;display:block;
+    touch-action:none;cursor:crosshair}
+  .tu-curva-grande:focus{outline:2px solid rgba(45,212,191,.6);outline-offset:2px}
+  .tu-dica{position:fixed;z-index:70;pointer-events:none;display:none;
+    background:#0b1626;border:1px solid var(--borda);border-radius:9px;
+    padding:5px 9px;font-size:12.5px;color:var(--texto);
+    box-shadow:0 8px 24px rgba(0,0,0,.45)}
   .tu-slider{padding:12px 0;border-bottom:1px solid var(--borda-suave)}
   .tu-slider:last-child{border-bottom:none}
   .tu-slider-cab{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;
@@ -706,6 +722,7 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         aria-label="Editor da curva tensão frequência. Arraste os pontos ou use as setas do teclado."></canvas>
       <div class="detalhe" id="tu-curva-info" style="font-size:13.5px">Lendo a curva da placa…</div>
       <div class="linha-botoes">
+        <button class="acao" id="tu-curva-editor">Editor da curva (janela grande)</button>
         <button class="acao secundario" id="tu-curva-travar">Travar ponto selecionado (lock)</button>
         <button class="acao secundario" id="tu-clock-travar">Travar clock no ponto (NVML)</button>
         <button class="acao secundario" id="tu-clock-destravar">Destravar clock</button>
@@ -726,6 +743,31 @@ pub const HTML: &str = r##"<!DOCTYPE html>
         (UAC uma vez) e <b>destrava no Reset e ao fechar</b> (salvo “manter ao
         fechar”); GeForce pode recusar — o erro aparece aqui, sem fingir.</p>
     </div>
+
+    <div class="tu-modal" id="tu-modal-curva" role="dialog" aria-modal="true"
+      aria-label="Editor da curva tensão frequência em janela grande">
+      <div class="tu-modal-caixa">
+        <div class="tu-modal-topo">
+          <h2>Editor da Curva Tensão/Frequência</h2>
+          <div class="detalhe" id="tu-curva-info-grande" style="font-size:13.5px"></div>
+          <button class="acao secundario" id="tu-modal-fechar">Fechar (Esc)</button>
+        </div>
+        <canvas id="tu-curva-grande" class="tu-curva-grande" tabindex="0"
+          aria-label="Editor grande da curva tensão frequência. Arraste os pontos ou use as setas do teclado."></canvas>
+        <div class="linha-botoes">
+          <button class="acao" id="tu-modal-aplicar">Aplicar</button>
+          <button class="acao secundario" id="tu-modal-travar">Travar ponto selecionado (lock)</button>
+          <button class="acao secundario" id="tu-modal-desfazer">Desfazer edição</button>
+          <button class="acao secundario" id="tu-modal-limpar">Limpar edição</button>
+        </div>
+        <p class="nota" style="margin:8px 0 0">Eixo de baixo: tensão (mV) ·
+          eixo da esquerda: frequência (MHz). Linha fantasma: curva como está
+          na placa; anel rosa: ponto de operação ao vivo. Arraste os pontos
+          (↑/↓ ajusta 15 MHz, ←/→ troca de ponto); fechar não perde as
+          edições — Aplicar escreve pelo mesmo fluxo, com leitura de volta.</p>
+      </div>
+    </div>
+    <div class="tu-dica" id="tu-curva-dica"></div>
 
     <h2>Curva de fan da GPU</h2>
     <div class="cartao">
@@ -2701,15 +2743,23 @@ function tuResumoPerfil(p){
 }
 
 // --- editor da curva VF ---
-function tuEscalaCurva(canvas){
+function tuEscalaCurva(canvas,expandido){
   const curva=tuEstado?tuEstado.curva:[];
   const tensoes=curva.map(p=>p.tensao_mv);
   const freqs=curva.map(p=>Math.max(p.base_mhz+p.offset_mhz,
     tuEditados[p.indice]||0));
-  const minT=Math.min.apply(null,tensoes), maxT=Math.max.apply(null,tensoes);
-  const minF=Math.max(0,Math.min.apply(null,freqs)-200);
-  const maxF=Math.max.apply(null,freqs)+200;
-  const margem={e:52,d:14,t:14,b:30};
+  let minT=Math.min.apply(null,tensoes), maxT=Math.max.apply(null,tensoes);
+  let minF=Math.max(0,Math.min.apply(null,freqs)-200);
+  let maxF=Math.max.apply(null,freqs)+200;
+  if(expandido){
+    // Eixos completos estilo editor dedicado: tensão ~700-1225 mV,
+    // frequência 500-3500 MHz, alargando só se a placa passar disso.
+    minT=Math.min(700,Math.floor(minT/25)*25);
+    maxT=Math.max(1225,Math.ceil(maxT/25)*25);
+    minF=Math.min(500,Math.floor(minF/250)*250);
+    maxF=Math.max(3500,Math.ceil(maxF/250)*250);
+  }
+  const margem=expandido?{e:58,d:18,t:22,b:38}:{e:52,d:14,t:14,b:30};
   const w=canvas.clientWidth,h=canvas.clientHeight;
   return {minT,maxT,minF,maxF,margem,w,h,
     x:t=>margem.e+(t-minT)/Math.max(1,(maxT-minT))*(w-margem.e-margem.d),
@@ -2717,7 +2767,11 @@ function tuEscalaCurva(canvas){
     freqDeY:y=>minF+(h-margem.b-y)/Math.max(1,(h-margem.t-margem.b))*(maxF-minF)};
 }
 function tuDesenharCurva(){
-  const canvas=$("tu-curva");
+  tuDesenharCurvaEm($("tu-curva"),false);
+  if($("tu-modal-curva").classList.contains("aberto"))
+    tuDesenharCurvaEm($("tu-curva-grande"),true);
+}
+function tuDesenharCurvaEm(canvas,expandido){
   if(!canvas||canvas.offsetParent===null) return;
   const dpr=window.devicePixelRatio||1;
   canvas.width=canvas.clientWidth*dpr; canvas.height=canvas.clientHeight*dpr;
@@ -2731,14 +2785,36 @@ function tuDesenharCurva(){
       :"Curva ainda não lida da placa.",16,28);
     return;
   }
-  const esc2=tuEscalaCurva(canvas), curva=tuEstado.curva;
-  ctx.strokeStyle="#22334f"; ctx.fillStyle="#8fb0d8"; ctx.font="11px Segoe UI";
-  for(let i=0;i<=4;i++){
-    const f=esc2.minF+(esc2.maxF-esc2.minF)*i/4, y=esc2.y(f);
-    ctx.beginPath(); ctx.moveTo(esc2.margem.e,y); ctx.lineTo(w-esc2.margem.d,y); ctx.stroke();
-    ctx.fillText(Math.round(f)+"",8,y+4);
-    const t=esc2.minT+(esc2.maxT-esc2.minT)*i/4, x=esc2.x(t);
-    ctx.fillText(Math.round(t)+" mV",x-16,h-10);
+  const esc2=tuEscalaCurva(canvas,expandido), curva=tuEstado.curva;
+  ctx.fillStyle="#8fb0d8"; ctx.font="11px Segoe UI";
+  if(expandido){
+    // Grade densa: frequência a cada 250 MHz (rótulo a cada 500),
+    // tensão a cada 25 mV (rótulo a cada 50).
+    for(let f=Math.ceil(esc2.minF/250)*250;f<=esc2.maxF;f+=250){
+      const y=esc2.y(f), rotulo=f%500===0;
+      ctx.strokeStyle=rotulo?"#26395c":"rgba(34,51,79,.55)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(esc2.margem.e,y); ctx.lineTo(w-esc2.margem.d,y); ctx.stroke();
+      if(rotulo){ ctx.textAlign="right"; ctx.fillText(f+"",esc2.margem.e-7,y+4); }
+    }
+    for(let t=Math.ceil(esc2.minT/25)*25;t<=esc2.maxT;t+=25){
+      const x=esc2.x(t), rotulo=t%50===0;
+      ctx.strokeStyle=rotulo?"#26395c":"rgba(34,51,79,.55)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(x,esc2.margem.t); ctx.lineTo(x,h-esc2.margem.b); ctx.stroke();
+      if(rotulo){ ctx.textAlign="center"; ctx.fillText(t+"",x,h-esc2.margem.b+16); }
+    }
+    ctx.textAlign="left"; ctx.font="bold 11.5px Segoe UI"; ctx.fillStyle="#a7b8cc";
+    ctx.fillText("MHz",8,14);
+    ctx.textAlign="right"; ctx.fillText("mV",w-esc2.margem.d,h-8);
+    ctx.textAlign="left";
+  }else{
+    ctx.strokeStyle="#22334f";
+    for(let i=0;i<=4;i++){
+      const f=esc2.minF+(esc2.maxF-esc2.minF)*i/4, y=esc2.y(f);
+      ctx.beginPath(); ctx.moveTo(esc2.margem.e,y); ctx.lineTo(w-esc2.margem.d,y); ctx.stroke();
+      ctx.fillText(Math.round(f)+"",8,y+4);
+      const t=esc2.minT+(esc2.maxT-esc2.minT)*i/4, x=esc2.x(t);
+      ctx.fillText(Math.round(t)+" mV",x-16,h-10);
+    }
   }
   // fantasma: curva como está na placa
   ctx.strokeStyle="rgba(143,176,216,.55)"; ctx.lineWidth=1.6; ctx.beginPath();
@@ -2756,10 +2832,15 @@ function tuDesenharCurva(){
   for(const p of curva){
     const alvo=tuEditados[p.indice]!==undefined?tuEditados[p.indice]:p.base_mhz+p.offset_mhz;
     const x=esc2.x(p.tensao_mv),y=esc2.y(alvo);
-    ctx.beginPath(); ctx.arc(x,y,p.indice===tuSelecionado?6:3.5,0,Math.PI*2);
+    ctx.beginPath(); ctx.arc(x,y,p.indice===tuSelecionado?(expandido?7:6):
+      (expandido?4.5:3.5),0,Math.PI*2);
     ctx.fillStyle=p.indice===tuSelecionado?"#fbbf24":
       (tuEditados[p.indice]!==undefined?"#5eead4":"#2dd4bf");
     ctx.fill();
+    if(expandido&&p.indice===tuHover){
+      ctx.beginPath(); ctx.arc(x,y,9,0,Math.PI*2);
+      ctx.strokeStyle="rgba(251,191,36,.85)"; ctx.lineWidth=1.8; ctx.stroke();
+    }
   }
   // ponto de operação ao vivo
   const tensao=tuVivo.tensao_mv||tuEstado.tensao_mv;
@@ -2773,11 +2854,12 @@ function tuDesenharCurva(){
   }
 }
 function tuInfoCurva(){
-  const info=$("tu-curva-info");
+  const info=$("tu-curva-info"), infoGrande=$("tu-curva-info-grande");
   if(!tuEstado||!tuEstado.curva||!tuEstado.curva.length){
-    info.textContent=tuEstado&&!tuEstado.disponivel
+    const texto0=tuEstado&&!tuEstado.disponivel
       ?"Sem GPU NVIDIA neste PC — nada para editar aqui."
       :"Lendo a curva da placa…";
+    info.textContent=texto0; if(infoGrande)infoGrande.textContent=texto0;
     return;
   }
   const editados=Object.keys(tuEditados).length;
@@ -2792,10 +2874,11 @@ function tuInfoCurva(){
       sel.base_mhz+" MHz, offset atual "+(sel.offset_mhz>=0?"+":"")+sel.offset_mhz+").";
   }
   info.textContent=texto;
+  if(infoGrande)infoGrande.textContent=texto;
 }
-function tuPontoPerto(canvas,evento){
+function tuPontoPerto(canvas,evento,expandido){
   if(!tuEstado||!tuEstado.curva.length) return null;
-  const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas);
+  const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas,expandido);
   const mx=evento.clientX-ret.left, my=evento.clientY-ret.top;
   let melhor=null,dist=1e9;
   for(const p of tuEstado.curva){
@@ -2803,28 +2886,48 @@ function tuPontoPerto(canvas,evento){
     const d=Math.hypot(esc2.x(p.tensao_mv)-mx,esc2.y(alvo)-my);
     if(d<dist){dist=d;melhor=p;}
   }
-  return dist<26?melhor:null;
+  return dist<(expandido?34:26)?melhor:null;
 }
-(function(){
-  const canvas=$("tu-curva");
+let tuHover=null;
+function tuLigarEditorCurva(canvas,expandido){
+  const dica=$("tu-curva-dica");
   canvas.addEventListener("pointerdown",e=>{
-    const ponto=tuPontoPerto(canvas,e); if(!ponto) return;
+    const ponto=tuPontoPerto(canvas,e,expandido); if(!ponto) return;
     tuSelecionado=ponto.indice; tuArrastando=ponto.indice;
     canvas.setPointerCapture(e.pointerId);
     tuDesenharCurva(); tuInfoCurva();
   });
   canvas.addEventListener("pointermove",e=>{
-    if(tuArrastando===null||!tuEstado||!tuPodeEscrever("curva_vf")) return;
-    const ponto=tuEstado.curva.find(p=>p.indice===tuArrastando); if(!ponto) return;
-    const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas);
-    // Mesmo piso/teto do backend: base ±1000 MHz — nada de
-    // montar lock impossível na tela p/ descobrir no Aplicar.
-    const pisoPonto=Math.max(1,ponto.base_mhz-1000);
-    const tetoPonto=ponto.base_mhz+1000;
-    let alvo=Math.round(esc2.freqDeY(e.clientY-ret.top)/15)*15;
-    alvo=Math.max(pisoPonto,Math.min(tetoPonto,alvo));
-    tuEditados[ponto.indice]=alvo;
-    tuDesenharCurva(); tuInfoCurva();
+    if(tuArrastando!==null&&tuEstado&&tuPodeEscrever("curva_vf")){
+      const ponto=tuEstado.curva.find(p=>p.indice===tuArrastando); if(!ponto) return;
+      const ret=canvas.getBoundingClientRect(), esc2=tuEscalaCurva(canvas,expandido);
+      // Mesmo piso/teto do backend: base ±1000 MHz — nada de
+      // montar lock impossível na tela p/ descobrir no Aplicar.
+      const pisoPonto=Math.max(1,ponto.base_mhz-1000);
+      const tetoPonto=ponto.base_mhz+1000;
+      let alvo=Math.round(esc2.freqDeY(e.clientY-ret.top)/15)*15;
+      alvo=Math.max(pisoPonto,Math.min(tetoPonto,alvo));
+      tuEditados[ponto.indice]=alvo;
+      tuDesenharCurva(); tuInfoCurva();
+    }
+    if(expandido){
+      const ponto=tuPontoPerto(canvas,e,true);
+      const novoHover=ponto?ponto.indice:null;
+      if(novoHover!==tuHover){ tuHover=novoHover; tuDesenharCurva(); }
+      if(ponto){
+        const alvo=tuEditados[ponto.indice]!==undefined?tuEditados[ponto.indice]
+          :ponto.base_mhz+ponto.offset_mhz;
+        dica.textContent=ponto.tensao_mv+" mV → "+alvo+" MHz"+
+          (tuEditados[ponto.indice]!==undefined?" (editado)":"");
+        dica.style.display="block";
+        dica.style.left=Math.min(e.clientX+14,window.innerWidth-190)+"px";
+        dica.style.top=(e.clientY+16)+"px";
+      }else dica.style.display="none";
+    }
+  });
+  canvas.addEventListener("pointerleave",()=>{
+    if(tuHover!==null){ tuHover=null; tuDesenharCurva(); }
+    dica.style.display="none";
   });
   const soltar=()=>{ tuArrastando=null; };
   canvas.addEventListener("pointerup",soltar);
@@ -2849,7 +2952,34 @@ function tuPontoPerto(canvas,evento){
     tuSelecionado=ordenada[pos].indice;
     e.preventDefault(); tuDesenharCurva(); tuInfoCurva();
   });
-})();
+}
+tuLigarEditorCurva($("tu-curva"),false);
+tuLigarEditorCurva($("tu-curva-grande"),true);
+// Modal grande: abrir/fechar não toca nas edições — fechar só
+// esconde; Aplicar continua pelo fluxo atual (helper elevado).
+function tuAbrirEditorCurva(){
+  $("tu-modal-curva").classList.add("aberto");
+  tuDesenharCurva(); tuInfoCurva();
+  $("tu-curva-grande").focus();
+}
+function tuFecharEditorCurva(){
+  $("tu-modal-curva").classList.remove("aberto");
+  $("tu-curva-dica").style.display="none"; tuHover=null;
+  tuDesenharCurva(); tuInfoCurva();
+}
+$("tu-curva-editor").addEventListener("click",tuAbrirEditorCurva);
+$("tu-modal-fechar").addEventListener("click",tuFecharEditorCurva);
+$("tu-modal-curva").addEventListener("pointerdown",e=>{
+  if(e.target===$("tu-modal-curva")) tuFecharEditorCurva();
+});
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"&&$("tu-modal-curva").classList.contains("aberto"))
+    tuFecharEditorCurva();
+});
+$("tu-modal-aplicar").addEventListener("click",()=>$("tu-aplicar").click());
+$("tu-modal-travar").addEventListener("click",()=>$("tu-curva-travar").click());
+$("tu-modal-desfazer").addEventListener("click",()=>$("tu-curva-desfazer").click());
+$("tu-modal-limpar").addEventListener("click",()=>$("tu-curva-limpar").click());
 
 // --- editor da curva de fan ---
 function tuEscalaFan(canvas){
